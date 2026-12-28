@@ -1,0 +1,19 @@
+# .NET
+[Bb]in/
+[Oo]bj/
+TestResults/
+artifacts/
+*.binlog
+
+# Local IDE state
+.vs/
+.idea/
+*.suo
+*.user
+*.rsuser
+*.sln.DotSettings.user
+
+# Runtime files
+*.log
+.env
+.env.local

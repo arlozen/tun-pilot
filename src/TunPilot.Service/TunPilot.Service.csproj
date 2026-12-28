@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../TunPilot.Core/TunPilot.Core.csproj" />
+    <ProjectReference Include="../TunPilot.Routing/TunPilot.Routing.csproj" />
+    <ProjectReference Include="../TunPilot.Network/TunPilot.Network.csproj" />
+    <ProjectReference Include="../TunPilot.Dns/TunPilot.Dns.csproj" />
+    <ProjectReference Include="../TunPilot.Proxy/TunPilot.Proxy.csproj" />
+    <ProjectReference Include="../TunPilot.IPC/TunPilot.IPC.csproj" />
+  </ItemGroup>
+</Project>
