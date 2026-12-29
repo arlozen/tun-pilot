@@ -1,0 +1,20 @@
+{
+  "outbounds": [
+    { "name": "DEFAULT", "type": "socks5", "host": "192.0.2.20", "port": 1080 },
+    { "name": "LAB", "type": "socks5", "host": "192.0.2.10", "port": 1080 }
+  ],
+  "directApps": [
+    { "type": "PROCESS-PATH", "value": "C:\\Tools\\launcher.exe", "includeDescendants": true, "enabled": true },
+    { "type": "PROCESS-NAME", "value": "standalone.exe", "includeDescendants": false }
+  ],
+  "rules": [
+    { "type": "DOMAIN", "value": "blocked.example.com", "outbound": "REJECT" },
+    { "type": "NETWORK", "value": "UDP", "outbound": "DEFAULT" },
+    { "type": "DOMAIN-SUFFIX", "value": "example.com", "outbound": "LAB" },
+    { "type": "IP-CIDR", "value": "198.51.100.0/24", "outbound": "DEFAULT" },
+    { "type": "PROCESS-PATH", "value": "C:\\Tools\\client.exe", "outbound": "LAB" },
+    { "type": "PROCESS-NAME", "value": "viewer.exe", "outbound": "LAB" },
+    { "type": "DST-PORT", "value": "443", "outbound": "LAB" },
+    { "type": "MATCH", "outbound": "DEFAULT" }
+  ]
+}

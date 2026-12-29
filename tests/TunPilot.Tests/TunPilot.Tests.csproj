@@ -18,4 +18,8 @@
     <ProjectReference Include="../../src/TunPilot.Proxy/TunPilot.Proxy.csproj" />
     <ProjectReference Include="../../src/TunPilot.IPC/TunPilot.IPC.csproj" />
   </ItemGroup>
+
+  <ItemGroup>
+    <None Include="../../examples/routing.json" Link="examples/routing.json" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
 </Project>
