@@ -2,9 +2,9 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.2 默认分流，仅白名单软件及允许跟随的子孙进程直连。** 给定 JSON 配置、模拟连接和可选的进程快照，引擎会返回决策来源、命中条目、继承层数、原因和出口。
+**v0.3 支持在 Windows 用户态查询连接归属并模拟分流。** 默认参与分流，仅白名单软件及允许跟随的子孙进程直连。无法确认归属时，域名、IP、端口、协议和兜底规则仍然生效。
 
-当前版本只做离线决策。桌面端与服务端仍为类库，不会读取系统进程、查询 DNS、建立代理连接或接管 TUN。
+桌面端与服务端仍为类库。只有显式创建监视器才会监视系统进程，调用方提供连接端点后才能查询归属。当前版本不安装驱动、不接管 TUN、不执行 DNS 查询或出口转发。`DIRECT` 和代理出口仅表示决策结果。
 
 ## 构建与测试
 
@@ -16,7 +16,47 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置和模拟连接，构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件和构造的连接表，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+
+## Windows 连接归属与模拟分流
+
+[WindowsRoutingMonitor](src/TunPilot.Service/WindowsRoutingMonitor.cs) 组装进程监视器、连接归属解析器和现有分流引擎。在 Windows 服务端代码中，可对已经观测到的一条本机出站连接做如下查询。`local` 和 `remote` 均为 `IPEndPoint`，`observedAt` 为首次观测时的 `DateTimeOffset`。监视器适合复用，结束时通过 `await using` 释放。
+
+```csharp
+using System.Net.Sockets;
+using TunPilot.Network;
+using TunPilot.Routing;
+using TunPilot.Service;
+
+var engine = RoutingEngine.FromFile("examples/routing.json");
+await using var monitor = new WindowsRoutingMonitor(engine);
+var key = new ConnectionKey(ProtocolType.Tcp, local.Address, local.Port,
+    remote.Address, remote.Port, observedAt);
+var (owner, decision) = await monitor.InspectAsync(key);
+Console.WriteLine($"{monitor.Mode} {owner.Status}，{owner.Reason}");
+Console.WriteLine($"{decision.Source} → {decision.Outbound.Name}，{decision.Reason}");
+```
+
+- **进程监视**会先订阅 ETW 启动和退出通知，再通过 Tool Help 获取完整快照，按创建时间建立进程树。默认每 5 秒重新校准。ETW 无权限或会话中断时，`Mode` 为 `SnapshotsOnly`，可通过 `EventError` 查看原因。周期快照失败时保留上一份完整进程树，错误见 `SnapshotError`。首次快照失败会释放订阅并抛出异常。
+- **实时身份校验**使用同一句柄读取创建时间和程序路径。首次连接早于进程通知时会按需校准。未观察到的短命父进程可能无法恢复，遇到这种情况不会推测继承关系。
+- **TCP** 按协议、本地地址及端口、远端地址及端口匹配 IPv4 或 IPv6 连接。仅接受握手中或已建立的连接，排除监听和关闭状态。
+- **UDP** 仅能确认端点的绑定进程。查询同时检查具体地址和通配地址，保留 IPv6 作用域。多个匹配项一律视为歧义，无法借助远端地址区分共享端口。绑定进程不能证明每个数据报的实际发送者。
+- **缓存**按五元组和首次观测时间区分连接，默认有效期 250 毫秒，最多 4096 项。只缓存已核实的进程身份，命中后仍核对存活状态和创建时间。重复查询同一条连接可复用 `key`，端口复用后的新连接必须使用新的首次观测时间。调用 `ReloadJson` 或 `ReloadFile` 后再次查询会按新规则决策。
+
+`owner.Status` 与 `decision.Source` 分别描述归属和路由决策。只有 `Resolved` 会向规则引擎提供进程快照，并且必须满足进程创建时间不晚于绑定时间、绑定时间不晚于首次观测时间。其他状态包括 `NotFound`、`Ambiguous`、`AccessDenied`、`ProcessExited`、`IdentityMismatch`、`Unsupported` 和 `QueryFailed`。这些状态不传递候选进程名和路径，避免误命中白名单。调用方已知域名时可传给 `InspectAsync` 的 `domain` 参数。
+
+### 可选的 Windows 手动回环验证
+
+保持 FlClash 和现有 TUN 运行，在仓库根目录执行以下命令。仅第一条用于编译，第二条才会启动[回环示例](examples/InspectLoopback.cs)。
+
+```powershell
+dotnet build examples/InspectLoopback.cs
+dotnet run --file examples/InspectLoopback.cs
+```
+
+示例在本机回环地址建立临时 TCP 连接并绑定 UDP 端点，支持 IPv6 时也会检查 IPv6。UDP 使用模拟远端，不发送数据报。预期各行显示 `Resolved`、`当前进程=True` 和规则选出的出口。若无法确认当前进程，程序会输出原因并返回非零退出码。`EventsAndSnapshots` 表示 ETW 已启动，普通账号也可在 `SnapshotsOnly` 模式下完成验证。
+
+示例正常结束时会关闭套接字、定时器和自己的 ETW 会话，不修改代理、路由、DNS 或防火墙，无需恢复网络设置。请勿将本机诊断数据提交到仓库。
 
 ## 试用分流规则
 
@@ -100,10 +140,10 @@ foreach (var id in new[] { child, standalone })
 | 项目 | 职责 |
 | --- | --- |
 | [TunPilot.Desktop](src/TunPilot.Desktop/) | Windows 桌面端，编辑配置、展示状态 |
-| [TunPilot.Service](src/TunPilot.Service/) | Windows 后台服务，管理组件生命周期并组装依赖 |
+| [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属查询与分流决策，管理监视器生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | 进程树维护，后续负责 TUN 设备和网络流量处理 |
+| [TunPilot.Network](src/TunPilot.Network/) | 进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存，后续负责 TUN 流量处理 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | DNS 解析、缓存和域名关联 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | 代理上游连接和出站转发 |
