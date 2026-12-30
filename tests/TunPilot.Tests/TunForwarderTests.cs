@@ -192,6 +192,35 @@ public sealed class TunForwarderTests : IAsyncDisposable
     }
 
     [Fact]
+    public async Task ReboundUdpPortCannotKeepThePreviousDirectGrant()
+    {
+        var first = new TaskCompletionSource<ConnectionKey>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var changed = new TaskCompletionSource<ConnectionKey>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var forwarder = new TunForwarder((key, _) =>
+        {
+            if (first.TrySetResult(key))
+                return ValueTask.FromResult(Outbound.Direct);
+            changed.SetResult(key);
+            return ValueTask.FromResult(Outbound.Reject);
+        }, _connector, canReuseDirectUdp: _ => false);
+        _running = forwarder.RunAsync(_outgoing.Take, bytes => _replies.Writer.TryWrite(bytes), Token);
+        var key = Key(ProtocolType.Udp, false);
+        _outgoing.Add(TransportPacket.Udp(key, [1]));
+        Assert.Equal(new byte[] { 1 }, (await _connector.Peer.ReceiveAsync(Token)).Buffer);
+        var original = await first.Task.WaitAsync(Token);
+        await Task.Delay(20, Token);
+        _outgoing.Add(TransportPacket.Udp(key, [2]));
+        var next = await changed.Task.WaitAsync(Token);
+        await WaitEmptyAsync(forwarder);
+        Assert.True(next.ObservedAt > original.ObservedAt);
+        Assert.Equal(original.LocalPort, next.LocalPort);
+        Assert.Equal(1, forwarder.DirectConnections);
+        Assert.Equal(1, forwarder.RejectedConnections);
+        Assert.Equal(0, _connector.Peer.Available);
+        Assert.Null(forwarder.LastError);
+    }
+
+    [Fact]
     public async Task RejectResetsSynDropsUdpAndDoesNotOpenAnOutlet()
     {
         var forwarder = Start(outbound: Outbound.Reject);

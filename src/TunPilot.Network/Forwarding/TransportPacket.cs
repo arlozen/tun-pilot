@@ -13,7 +13,7 @@ internal enum TcpFlags : byte
 
 // Payload 借用 ReceivePacket 返回的数组，排队期间不再修改它。
 internal readonly record struct TransportPacket(ReadOnlyMemory<byte> Payload, TcpFlags Flags = 0,
-    uint Sequence = 0, uint Ack = 0, ushort Window = 0, int Mss = 0)
+    uint Sequence = 0, uint Ack = 0, ushort Window = 0, int Mss = 0, ConnectionKey? Datagram = null)
 {
     internal const int MaxSegment = 1200;
     internal bool IsSyn => (Flags & (TcpFlags.Syn | TcpFlags.Ack | TcpFlags.Rst | TcpFlags.Fin)) == TcpFlags.Syn;
@@ -50,7 +50,7 @@ internal readonly record struct TransportPacket(ReadOnlyMemory<byte> Payload, Tc
                 BinaryPrimitives.ReadUInt32BigEndian(body[8..]), Read16(body, 14), mss);
         }
         else
-            packet = new(payload);
+            packet = new(payload, Datagram: flow);
         key = flow;
         return true;
     }

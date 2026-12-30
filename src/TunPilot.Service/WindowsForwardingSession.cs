@@ -33,7 +33,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
             {
                 var (_, decision) = await monitor.InspectAsync(key, cancellationToken: token).ConfigureAwait(false);
                 return decision.Outbound;
-            }, connector, options);
+            }, connector, options, monitor.CanReuseUdpBinding);
             adapter.ConfigureNetwork(configuration, cancellationToken);
             return new WindowsForwardingSession(adapter, monitor, forwarder, cancellationToken);
         }

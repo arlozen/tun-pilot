@@ -121,6 +121,24 @@ public sealed class ConnectionOwnerTests
     }
 
     [Fact]
+    public async Task UdpReuseRechecksBindingsWhileIdentityIsStillCached()
+    {
+        await using var monitor = new ProcessMonitor(new ProcessStub(Root, Child, Other));
+        var table = new Table(UdpRow);
+        var resolver = new ConnectionOwnerResolver(table, monitor, clock: new TestClock());
+        Assert.Equal(Child.Identity, (await resolver.ResolveAsync(Udp)).Process?.Identity);
+        Assert.True(resolver.CanReuseUdpBinding(Udp));
+        table.Rows = [UdpRow with { ProcessId = 30, BoundAt = Udp.ObservedAt.AddMilliseconds(1) }];
+        Assert.False(resolver.CanReuseUdpBinding(Udp));
+        table.Rows = [UdpRow, UdpRow with { LocalAddress = IPAddress.Any, ProcessId = 30 }];
+        Assert.False(resolver.CanReuseUdpBinding(Udp));
+        table.Rows = [UdpRow with { BoundAt = null }];
+        Assert.False(resolver.CanReuseUdpBinding(Udp));
+        table.Rows = [];
+        Assert.False(resolver.CanReuseUdpBinding(Udp));
+    }
+
+    [Fact]
     public async Task ExpiryAndNewObservationInvalidateCachedBindingEvenForLivingProcess()
     {
         var clock = new TestClock();

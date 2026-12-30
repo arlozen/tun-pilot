@@ -29,4 +29,6 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
     }
 
     public ValueTask DisposeAsync() => _processes.DisposeAsync();
+
+    internal bool CanReuseUdpBinding(ConnectionKey key) => _resolver.CanReuseUdpBinding(key);
 }

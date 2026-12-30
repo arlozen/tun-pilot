@@ -126,6 +126,25 @@ public sealed class ConnectionOwnerResolver : IConnectionOwnerResolver
         }
     }
 
+    /// <summary>复用已核实的 UDP 直连前重新检查绑定，不使用进程身份缓存。</summary>
+    public bool CanReuseUdpBinding(ConnectionKey original)
+    {
+        ArgumentNullException.ThrowIfNull(original);
+        if (original.Protocol != ProtocolType.Udp)
+            throw new ArgumentException("需要 UDP 连接。", nameof(original));
+        var rows = _tables.Read(original.Protocol, original.LocalAddress.AddressFamily, original.LocalPort);
+        bool found = false;
+        foreach (var row in rows)
+        {
+            if (!Matches(original, row))
+                continue;
+            if (found || row.ProcessId <= 0 || row.BoundAt is not { } bound || bound > original.ObservedAt)
+                return false;
+            found = true;
+        }
+        return found;
+    }
+
     private static bool Matches(ConnectionKey key, ConnectionRow row)
     {
         if (row.LocalPort != key.LocalPort || key.LocalAddress.AddressFamily != row.LocalAddress.AddressFamily)

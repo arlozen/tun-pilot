@@ -31,6 +31,7 @@ public sealed class TunForwarder
     private readonly Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> _route;
     private readonly IOutboundConnector _connector;
     private readonly ForwardingOptions _options;
+    private readonly Func<ConnectionKey, bool>? _canReuseDirectUdp;
     private readonly Dictionary<FlowId, Flow> _flows = [];
     private readonly Lock _gate = new();
     private int _running;
@@ -46,11 +47,13 @@ public sealed class TunForwarder
     public Exception? LastError => _lastError;
 
     public TunForwarder(Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> route,
-        IOutboundConnector connector, ForwardingOptions? options = null)
+        IOutboundConnector connector, ForwardingOptions? options = null,
+        Func<ConnectionKey, bool>? canReuseDirectUdp = null)
     {
         _route = route ?? throw new ArgumentNullException(nameof(route));
         _connector = connector ?? throw new ArgumentNullException(nameof(connector));
         _options = options ?? new ForwardingOptions();
+        _canReuseDirectUdp = canReuseDirectUdp;
         _options.Validate();
     }
 
@@ -119,8 +122,6 @@ public sealed class TunForwarder
                 {
                     SingleReader = true, SingleWriter = true
                 });
-                if (!tcp)
-                    queue.Writer.TryWrite(packet);
                 var task = Task.Run(async () =>
                 {
                     try { await ForwardAsync(key, packet, queue.Reader, send, stop); }
@@ -142,34 +143,42 @@ public sealed class TunForwarder
     private async Task ForwardAsync(ConnectionKey key, TransportPacket first, ChannelReader<TransportPacket> input,
         Action<byte[]> send, CancellationToken stop)
     {
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        lifetime.CancelAfter(_options.ConnectTimeout);
         var target = new IPEndPoint(key.RemoteAddress, key.RemotePort);
         TcpFlow? tcp = null;
         try
         {
-            var outbound = await _route(key, lifetime.Token);
-            if (outbound == Outbound.Reject)
+            while (!stop.IsCancellationRequested)
             {
-                Interlocked.Increment(ref _rejected);
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                lifetime.CancelAfter(_options.ConnectTimeout);
+                var outbound = await _route(key, lifetime.Token);
+                if (outbound == Outbound.Reject)
+                {
+                    Interlocked.Increment(ref _rejected);
+                    if (key.Protocol == ProtocolType.Tcp)
+                        send(first.Reset(key));
+                    return;
+                }
                 if (key.Protocol == ProtocolType.Tcp)
-                    send(first.Reset(key));
-                return;
-            }
-            if (key.Protocol == ProtocolType.Tcp)
-            {
-                using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
-                CountOpen(outbound);
-                lifetime.CancelAfter(_options.TcpIdleTimeout);
-                tcp = new TcpFlow(key, first, send);
-                await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
-            }
-            else
-            {
+                {
+                    using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
+                    CountOpen(outbound);
+                    lifetime.CancelAfter(_options.TcpIdleTimeout);
+                    tcp = new TcpFlow(key, first, send);
+                    await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
+                    return;
+                }
+
                 await using var udp = await _connector.OpenUdpAsync(outbound, target, lifetime.Token);
                 CountOpen(outbound);
+                await udp.SendAsync(first.Payload, lifetime.Token);
                 lifetime.CancelAfter(_options.UdpIdleTimeout);
-                await RelayUdpAsync(key, udp, input, send, lifetime);
+                var next = await RelayUdpAsync(key, udp, input, send, lifetime, outbound == Outbound.Direct);
+                if (next is not { Datagram: { } observation } packet)
+                    return;
+                // 端口被复用。先释放旧关联，再用触发重查的数据报及其实际到达时间重新分流。
+                key = observation;
+                first = packet;
             }
         }
         catch (Exception error)
@@ -194,8 +203,8 @@ public sealed class TunForwarder
             Interlocked.Increment(ref _proxied);
     }
 
-    private async Task RelayUdpAsync(ConnectionKey key, IUdpAssociation udp, ChannelReader<TransportPacket> input,
-        Action<byte[]> send, CancellationTokenSource lifetime)
+    private async Task<TransportPacket?> RelayUdpAsync(ConnectionKey key, IUdpAssociation udp,
+        ChannelReader<TransportPacket> input, Action<byte[]> send, CancellationTokenSource lifetime, bool direct)
     {
         var token = lifetime.Token;
         var outgoing = input.ReadAsync(token).AsTask();
@@ -208,7 +217,10 @@ public sealed class TunForwarder
                 await Task.WhenAny(outgoing, incoming);
                 if (outgoing.IsCompleted)
                 {
-                    await udp.SendAsync((await outgoing).Payload, token);
+                    var packet = await outgoing;
+                    if (direct && _canReuseDirectUdp?.Invoke(key) == false)
+                        return packet;
+                    await udp.SendAsync(packet.Payload, token);
                     outgoing = input.ReadAsync(token).AsTask();
                 }
                 if (incoming.IsCompleted)
@@ -230,5 +242,6 @@ public sealed class TunForwarder
             lifetime.Cancel();
             await Task.WhenAll(outgoing, incoming).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         }
+        return null;
     }
 }
