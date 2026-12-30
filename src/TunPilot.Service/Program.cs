@@ -1,3 +1,5 @@
+using TunPilot.IPC;
+
 namespace TunPilot.Service;
 
 internal static class Program
@@ -45,7 +47,7 @@ internal static class Program
         Console.CancelKeyPress += Cancel;
         try
         {
-            await using var runtime = await ServiceRuntime.OpenAsync(path);
+            await using var runtime = await ServiceRuntime.OpenAsync(path, ControlProtocol.PipeName);
             Console.WriteLine("start | stop | restart | reload | status | exit");
             Console.WriteLine(await runtime.ExecuteAsync(RuntimeCommand.Status));
             while (!stop.IsCancellationRequested)

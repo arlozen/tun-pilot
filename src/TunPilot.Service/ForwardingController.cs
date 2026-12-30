@@ -146,9 +146,14 @@ internal sealed class ForwardingController(
 
     public Task StopAsync() => StopAsync(dispose: false);
 
-    private async Task StopAsync(bool dispose)
+    public void CancelStartup()
     {
         lock (_sync) _starting?.Cancel();
+    }
+
+    private async Task StopAsync(bool dispose)
+    {
+        CancelStartup();
         await _gate.WaitAsync().ConfigureAwait(false);
         try
         {

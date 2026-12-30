@@ -1,5 +1,7 @@
 using System.ComponentModel;
+using System.Runtime.ExceptionServices;
 using System.Text.Json;
+using TunPilot.IPC;
 
 namespace TunPilot.Service;
 
@@ -13,6 +15,8 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     private readonly RuntimeConfiguration.LogOptions _logging;
     private readonly PeriodicTimer _timer;
     private readonly Lock _output = new();
+    private readonly SemaphoreSlim _commands = new(1);
+    private ControlServer? _server;
     private readonly DateTimeOffset _created = DateTimeOffset.UtcNow;
     private readonly Task _reporting;
     private Exception? _lastFault;
@@ -29,7 +33,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
         _reporting = ReportAsync();
     }
 
-    public static async Task<ServiceRuntime> OpenAsync(string path)
+    public static async Task<ServiceRuntime> OpenAsync(string path, string? pipeName = null)
     {
         var config = RuntimeConfiguration.Load(path);
         var runtime = new ServiceRuntime(path, config.Logging, new(OwnedSession.StartAsync));
@@ -41,6 +45,8 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 await runtime._controller.StartAsync(config).ConfigureAwait(false);
                 runtime.Publish("AutoStart");
             }
+            if (pipeName is not null)
+                runtime._server = new(runtime, pipeName);
             return runtime;
         }
         catch
@@ -52,35 +58,66 @@ internal sealed class ServiceRuntime : IAsyncDisposable
 
     public async Task<string> ExecuteAsync(RuntimeCommand command)
     {
+        var (status, failure) = await RunAsync(command, CancellationToken.None).ConfigureAwait(false);
+        if (failure is not null)
+            ExceptionDispatchInfo.Throw(failure);
+        return JsonSerializer.Serialize(status);
+    }
+
+    internal async Task<ControlResponse> HandleAsync(ControlRequest request, CancellationToken stop)
+    {
+        if (request.Command == nameof(ControlCommand.Status))
+            return new(ControlProtocol.Version, request.RequestId, null, Snapshot());
         try
         {
-            switch (command)
-            {
-                case RuntimeCommand.Start:
-                case RuntimeCommand.Restart:
-                case RuntimeCommand.Reload:
-                    var next = RuntimeConfiguration.Load(_path);
-                    if (next.Logging != _logging)
-                        throw new InvalidOperationException("日志参数变更需要重新启动服务进程。");
-                    if (command == RuntimeCommand.Reload)
-                        await _controller.ReloadAsync(next).ConfigureAwait(false);
-                    else
-                        await _controller.StartAsync(next, command == RuntimeCommand.Restart).ConfigureAwait(false);
-                    break;
-                case RuntimeCommand.Stop:
-                    await _controller.StopAsync().ConfigureAwait(false);
-                    break;
-                case RuntimeCommand.Status:
-                    break;
-                default:
-                    throw new ArgumentOutOfRangeException(nameof(command));
-            }
-            return Publish(command.ToString());
+            var command = Enum.Parse<RuntimeCommand>(request.Command);
+            var (status, failure) = await RunAsync(command, stop).ConfigureAwait(false);
+            return new(ControlProtocol.Version, request.RequestId, ErrorCode(failure), status);
         }
         catch (Exception error)
         {
-            Publish(command.ToString(), error);
-            throw;
+            return new(ControlProtocol.Version, request.RequestId, ErrorCode(error), Snapshot());
+        }
+    }
+
+    // 读配置、应用和发布结果按同一顺序执行。停止仍能中断正在进行的启动。
+    private async Task<(RuntimeStatus Status, Exception? Failure)> RunAsync(RuntimeCommand command, CancellationToken stop)
+    {
+        if (command == RuntimeCommand.Stop)
+            _controller.CancelStartup();
+        await _commands.WaitAsync(stop).ConfigureAwait(false);
+        try
+        {
+            Exception? failure = null;
+            try { await ApplyAsync(command).ConfigureAwait(false); }
+            catch (Exception error) { failure = error; }
+            return (Publish(command.ToString(), failure), failure);
+        }
+        finally { _commands.Release(); }
+    }
+
+    private async Task ApplyAsync(RuntimeCommand command)
+    {
+        switch (command)
+        {
+            case RuntimeCommand.Start:
+            case RuntimeCommand.Restart:
+            case RuntimeCommand.Reload:
+                var next = RuntimeConfiguration.Load(_path);
+                if (next.Logging != _logging)
+                    throw new InvalidOperationException("日志参数变更需要重新启动服务进程。");
+                if (command == RuntimeCommand.Reload)
+                    await _controller.ReloadAsync(next).ConfigureAwait(false);
+                else
+                    await _controller.StartAsync(next, command == RuntimeCommand.Restart).ConfigureAwait(false);
+                break;
+            case RuntimeCommand.Stop:
+                await _controller.StopAsync().ConfigureAwait(false);
+                break;
+            case RuntimeCommand.Status:
+                break;
+            default:
+                throw new ArgumentOutOfRangeException(nameof(command));
         }
     }
 
@@ -101,16 +138,36 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     {
         null => null,
         Win32Exception native => $"{native.GetType().Name}({native.NativeErrorCode})",
-        JsonException json => $"JsonException({json.Path})",
+        JsonException => "JsonException",
         _ => error.GetType().Name
     };
 
-    private string Publish(string? action, Exception? error = null)
+    private RuntimeStatus Snapshot()
+    {
+        lock (_output)
+            return Snapshot(_controller.Status, !_closed);
+    }
+
+    private RuntimeStatus Snapshot(ForwardingStatus status, bool running)
+    {
+        var f = status.Forwarder;
+        var (tcp, udp) = f?.ActiveByProtocol ?? (0, 0);
+        return new(DateTimeOffset.UtcNow, Environment.ProcessId, _created, running, status.State.ToString(),
+            status.Revision, status.StartedAt, status.Adapter, tcp, udp, status.Dns?.AssociatedAddresses ?? 0,
+            f is null ? null : new(
+                f.DirectConnections, f.ProxiedConnections, f.RejectedConnections, f.FailedConnections,
+                f.UploadedBytes, f.DownloadedBytes, f.TlsSniConnections, f.HttpHostConnections,
+                f.SniffFallbacks, f.LastProxyAttempt, f.DroppedPackets, f.FilteredPackets,
+                f.QueueFullDrops, f.ConnectionLimitDrops, f.UnmatchedTcpDrops,
+                f.SendRingDrops, f.OversizedDrops, ErrorCode(f.LastError)),
+            ErrorCode(status.Error), _lastCommand, _commandNumber, _commandError);
+    }
+
+    private RuntimeStatus Publish(string? action, Exception? error = null)
     {
         lock (_output)
         {
-            if (_closed)
-                return string.Empty;
+            ObjectDisposedException.ThrowIf(_closed, this);
             var status = _controller.Status;
             if (status.Error is not null && status.Error != _lastFault)
                 action ??= "Fault";
@@ -120,34 +177,15 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 _lastCommand = action;
                 _commandError = ErrorCode(error);
             }
-            var f = status.Forwarder;
-            var (tcp, udp) = f?.ActiveByProtocol ?? (0, 0);
-            var now = DateTimeOffset.UtcNow;
-            var json = JsonSerializer.Serialize(new
-            {
-                Timestamp = now, Process = Environment.ProcessId, HostStartedAt = _created,
-                HostRunning = action != "Close", State = status.State.ToString(), status.Revision,
-                status.StartedAt, status.Adapter, ActiveTcp = tcp, ActiveUdp = udp,
-                DnsAddresses = status.Dns?.AssociatedAddresses ?? 0,
-                Traffic = f is null ? null : new
-                {
-                    f.DirectConnections, f.ProxiedConnections, f.RejectedConnections, f.FailedConnections,
-                    f.UploadedBytes, f.DownloadedBytes, f.TlsSniConnections, f.HttpHostConnections,
-                    f.SniffFallbacks, f.LastProxyAttempt, f.DroppedPackets, f.FilteredPackets,
-                    f.QueueFullDrops, f.ConnectionLimitDrops, f.UnmatchedTcpDrops,
-                    f.SendRingDrops, f.OversizedDrops, LastError = ErrorCode(f.LastError)
-                },
-                Error = ErrorCode(status.Error), LastCommand = _lastCommand,
-                CommandNumber = _commandNumber, CommandError = _commandError
-            });
+            var snapshot = Snapshot(status, action != "Close");
             var file = _path + ".status.json";
-            ReplaceStatus(file, json);
+            ReplaceStatus(file, JsonSerializer.Serialize(snapshot));
             if (action is not null)
             {
                 string log = _path + ".log";
                 var line = JsonSerializer.Serialize(new
                 {
-                    Timestamp = now, Action = action, State = status.State.ToString(),
+                    snapshot.Timestamp, Action = action, State = status.State.ToString(),
                     status.Revision, Error = ErrorCode(error ?? status.Error)
                 }) + Environment.NewLine;
                 if (File.Exists(log) && new FileInfo(log).Length + System.Text.Encoding.UTF8.GetByteCount(line) > _logging.MaxBytes)
@@ -155,7 +193,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 File.AppendAllText(log, line);
                 _lastFault = status.Error;
             }
-            return json;
+            return snapshot;
         }
     }
 
@@ -180,9 +218,11 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _timer.Dispose();
+        var draining = _server?.DisposeAsync() ?? ValueTask.CompletedTask;
         try { await _controller.DisposeAsync().ConfigureAwait(false); }
         finally
         {
+            await draining.ConfigureAwait(false);
             await _reporting.ConfigureAwait(false);
             lock (_output)
             {

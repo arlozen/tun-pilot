@@ -1,4 +1,5 @@
 using System.ServiceProcess;
+using TunPilot.IPC;
 
 namespace TunPilot.Service;
 
@@ -25,7 +26,7 @@ internal sealed class WindowsServiceHost : ServiceBase
     protected override void OnStart(string[] args)
     {
         RequestAdditionalTime(TimeSpan.FromSeconds(60));
-        _runtime = ServiceRuntime.OpenAsync(_path).GetAwaiter().GetResult();
+        _runtime = ServiceRuntime.OpenAsync(_path, ControlProtocol.PipeName).GetAwaiter().GetResult();
     }
 
     protected override void OnCustomCommand(int command)
