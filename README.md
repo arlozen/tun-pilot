@@ -482,6 +482,7 @@ foreach (var id in new[] { child, standalone })
 **从 v0.1 迁移时**，将直连软件从 `rules` 移到 `directApps`，去掉这些条目的 `outbound`。删除或改写其他指向 `DIRECT` 的规则，并将 `MATCH` 改为代理出口。旧配置若仍允许普通规则直连或默认拒绝，加载会失败。
 
 - `outbounds` 至少定义一个代理。每项必须指定唯一的 `name`、`type`（当前支持 `socks5`）、`host`（域名或 IP 地址）和整数 `port`（1 到 65535）。出口名不区分大小写，不能覆盖内置的 `DIRECT` 和 `REJECT`。
+- 每个代理可选填 `capabilities`，例如 `{"tcp4":true,"udp4":false,"tcp6":false,"udp6":false}`。四个布尔值分别限制最终目标的协议和地址族。省略整个对象沿用尝试建连的行为，显式禁用时连接器不会连接上游。
 - `rules` 按数组顺序匹配，首条命中生效。每条规则通过 `outbound` 引用代理出口或 `REJECT`。仅最后一条使用 `MATCH`，必须显式指定已定义的代理。
 - JSON 字段名区分大小写，重复或未知字段会导致加载失败。`type` 不区分大小写。除 `MATCH` 外，每条规则都需要字符串 `value`。
 

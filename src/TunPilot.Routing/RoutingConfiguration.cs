@@ -18,7 +18,12 @@ internal static class RoutingConfiguration
         public DirectAppRule?[] DirectApps { get; init; } = [];
     }
 
-    private sealed record Proxy(string Name, string Type, string Host, int Port);
+    private sealed record Proxy(string Name, string Type, string Host, int Port)
+    {
+        // 属性缺省兼容旧配置，显式 null 或不完整声明均不能放宽限制。
+        [DisallowNull]
+        public ProxyCapabilities? Capabilities { get; init; }
+    }
     private sealed record Rule(string Type, string Outbound, string? Value = null);
 
     private static readonly JsonSerializerOptions Options = new()
@@ -88,7 +93,10 @@ internal static class RoutingConfiguration
             string host = TryParseAddress(proxy.Host, out var address)
                 ? address.ToString()
                 : NormalizeDomain(proxy.Host, $"{path}.host");
-            outbounds.Add(proxy.Name, new Outbound.Socks5(proxy.Name, host, proxy.Port));
+            outbounds.Add(proxy.Name, new Outbound.Socks5(proxy.Name, host, proxy.Port)
+            {
+                Capabilities = proxy.Capabilities
+            });
         }
 
         return outbounds;

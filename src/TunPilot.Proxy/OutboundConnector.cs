@@ -15,7 +15,7 @@ public sealed class OutboundConnector(
         if (outbound == Outbound.Direct)
             return await ConnectAsync(target, ProtocolType.Tcp, cancellationToken);
 
-        var control = await ConnectProxyAsync(outbound, cancellationToken);
+        var control = await ConnectProxyAsync(outbound, ProtocolType.Tcp, target, cancellationToken);
         try
         {
             await Socks5Protocol.RequestAsync(control, target, cancellationToken);
@@ -34,7 +34,7 @@ public sealed class OutboundConnector(
         if (outbound == Outbound.Direct)
             return new UdpAssociation(await ConnectAsync(target, ProtocolType.Udp, cancellationToken));
 
-        var control = await ConnectProxyAsync(outbound, cancellationToken);
+        var control = await ConnectProxyAsync(outbound, ProtocolType.Udp, target, cancellationToken);
         try
         {
             var (host, port) = await Socks5Protocol.RequestAsync(control, null, cancellationToken);
@@ -65,11 +65,14 @@ public sealed class OutboundConnector(
             ?? throw new IOException("未提供代理主机名的解析结果。");
     }
 
-    private async ValueTask<Socket> ConnectProxyAsync(Outbound outbound, CancellationToken token)
+    private async ValueTask<Socket> ConnectProxyAsync(Outbound outbound, ProtocolType protocol,
+        IPEndPoint target, CancellationToken token)
     {
         if (outbound is not Outbound.Socks5 proxy)
             throw new InvalidOperationException("出口拒绝连接或不受支持。");
 
+        if (proxy.Capabilities?.Allows(protocol, target.AddressFamily) == false)
+            throw new NotSupportedException("代理未启用此协议和目标地址族。");
         var addresses = Resolve(proxy.Host);
         for (int i = 0; i < addresses.Count; i++)
         {
