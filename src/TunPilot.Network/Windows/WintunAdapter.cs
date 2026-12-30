@@ -15,6 +15,11 @@ public sealed class WintunAdapter : IDisposable
     public ulong Luid { get; }
     public bool IsOwner { get; }
 
+    internal System.Net.IPAddress? Ipv4Broadcast
+    {
+        get { lock (_adapter) return _network.Ipv4Broadcast; }
+    }
+
     /// <summary>是否还有本会话创建、尚未撤销的网络配置。部分恢复失败时也为 true。</summary>
     public bool HasNetworkChanges
     {

@@ -35,15 +35,28 @@ public sealed class TunForwarderTests : IAsyncDisposable
         new(protocol, IPAddress.Parse(ipv6 ? "2001:db8::9" : "198.51.100.9"), 443,
             IPAddress.Parse(ipv6 ? "2001:db8:1::1" : "192.0.2.1"), port, DateTimeOffset.UnixEpoch);
 
-    private TunForwarder Start(ForwardingOptions? options = null, Outbound? outbound = null)
+    private TunForwarder Start(ForwardingOptions? options = null, Outbound? outbound = null, IPAddress? broadcast = null)
     {
         var forwarder = new TunForwarder((key, _) =>
         {
             _decisions.Enqueue(key);
             return ValueTask.FromResult(outbound ?? Outbound.Direct);
         }, _connector, options);
-        _running = forwarder.RunAsync(_outgoing.Take, bytes => _replies.Writer.TryWrite(bytes), Token);
+        _running = forwarder.RunAsync(_outgoing.Take, bytes => _replies.Writer.TryWrite(bytes), Token, broadcast);
         return forwarder;
+    }
+
+    [Fact]
+    public async Task SubnetBroadcastIsDroppedBeforeRoutingButUnicastOnSamePortIsForwarded()
+    {
+        var local = IPAddress.Parse("192.0.2.1");
+        var broadcast = IPAddress.Parse("192.0.2.3");
+        var forwarder = Start(broadcast: broadcast);
+        _outgoing.Add(TransportPacket.Udp(new(ProtocolType.Udp, broadcast, 137, local, 137), [1]));
+        _outgoing.Add(TransportPacket.Udp(new(ProtocolType.Udp, IPAddress.Parse("192.0.2.2"), 137, local, 137), [2]));
+        Assert.Equal(new byte[] { 2 }, (await _connector.Peer.ReceiveAsync(Token)).Buffer);
+        Assert.Single(_decisions);
+        Assert.Equal(1, forwarder.DroppedPackets);
     }
 
     private async Task<TransportPacket> ReadAsync(ConnectionKey key)

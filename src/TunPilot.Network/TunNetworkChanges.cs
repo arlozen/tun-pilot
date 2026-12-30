@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
 using System.Net.NetworkInformation;
@@ -20,6 +21,7 @@ internal sealed class TunNetworkChanges
     private readonly List<Action> _undo = [];
 
     internal bool HasChanges => _undo.Count > 0;
+    internal IPAddress? Ipv4Broadcast { get; private set; }
 
     internal void Apply(ulong luid, ITunNetwork network, TunNetworkConfiguration configuration, CancellationToken token)
     {
@@ -35,6 +37,14 @@ internal sealed class TunNetworkChanges
                 token.ThrowIfCancellationRequested();
                 network.CreateAddress(luid, address);
                 _undo.Add(() => network.DeleteAddress(luid, address));
+                // /31 两端均可用，/32 是主机地址。其它 IPv4 直连前缀的全 1 主机位表示子网广播。
+                byte[] bytes = address.Address.GetAddressBytes();
+                if (bytes.Length == 4 && address.PrefixLength < 31)
+                {
+                    uint hostBits = uint.MaxValue >> address.PrefixLength;
+                    BinaryPrimitives.WriteUInt32BigEndian(bytes, BinaryPrimitives.ReadUInt32BigEndian(bytes) | hostBits);
+                    Ipv4Broadcast = new IPAddress(bytes);
+                }
             }
 
             // 等待 Windows 完成重复地址检测。两个地址族共用同一个超时窗口。
@@ -88,6 +98,8 @@ internal sealed class TunNetworkChanges
                 (errors ??= []).Add(error);
             }
         }
+        if (!HasChanges)
+            Ipv4Broadcast = null;
         if (errors is not null)
             throw new AggregateException("未能完全恢复网卡配置。", errors);
     }

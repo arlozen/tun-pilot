@@ -57,11 +57,11 @@ public sealed class TunForwarder
     public Task RunAsync(WintunAdapter adapter, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(adapter);
-        return RunAsync(adapter.ReceivePacket, adapter.SendPacket, cancellationToken);
+        return RunAsync(adapter.ReceivePacket, adapter.SendPacket, cancellationToken, adapter.Ipv4Broadcast);
     }
 
     internal async Task RunAsync(Func<CancellationToken, byte[]> receive, Action<byte[]> send,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken, IPAddress? ipv4Broadcast = null)
     {
         if (Interlocked.Exchange(ref _running, 1) != 0)
             throw new InvalidOperationException("转发器已经在运行。");
@@ -72,7 +72,7 @@ public sealed class TunForwarder
             await Task.Factory.StartNew(() =>
             {
                 while (!stop.IsCancellationRequested)
-                    Dispatch(receive(stop.Token), Write, stop.Token);
+                    Dispatch(receive(stop.Token), Write, stop.Token, ipv4Broadcast);
             }, stop.Token, TaskCreationOptions.LongRunning, TaskScheduler.Default).ConfigureAwait(false);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
@@ -96,9 +96,9 @@ public sealed class TunForwarder
         }
     }
 
-    private void Dispatch(byte[] bytes, Action<byte[]> send, CancellationToken stop)
+    private void Dispatch(byte[] bytes, Action<byte[]> send, CancellationToken stop, IPAddress? ipv4Broadcast)
     {
-        if (!TransportPacket.TryRead(bytes, out var key, out var packet))
+        if (!TransportPacket.TryRead(bytes, out var key, out var packet) || key.RemoteAddress.Equals(ipv4Broadcast))
         {
             Interlocked.Increment(ref _dropped);
             return;

@@ -14,6 +14,20 @@ public sealed class TunNetworkTests
     private static TunNetworkConfiguration DualStack => new() { Addresses = [V4, V6] };
 
     [Theory]
+    [InlineData(22, "192.0.3.255")]
+    [InlineData(30, "192.0.2.3")]
+    [InlineData(31, null)]
+    [InlineData(32, null)]
+    public void BroadcastFollowsAppliedPrefixAndIsClearedOnRestore(int prefix, string? expected)
+    {
+        using var owner = Start();
+        owner.ConfigureNetwork(new() { Addresses = [V6, new(V4.Address, prefix)] }, new NetworkStub());
+        Assert.Equal(expected, owner.Ipv4Broadcast?.ToString());
+        owner.RestoreNetwork();
+        Assert.Null(owner.Ipv4Broadcast);
+    }
+
+    [Theory]
     [InlineData("192.0.2.2", 4)]
     [InlineData("2001:db8:1234:5678:abcd:ef01:2345:6789", 8)]
     public void NativeAddressUsesWindowsLayoutAndNetworkByteOrder(string value, int offset)
