@@ -2,9 +2,9 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.6 支持为临时 Wintun 网卡配置 IPv4 和 IPv6 地址，按网段或默认路由接管流量，排除上游地址并恢复网络。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
+**v0.7 支持按进程和分流规则转发 Wintun 收到的 IPv4、IPv6 单播 TCP 连接和 UDP 数据报。** 白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
-桌面端和服务端仍为类库。收发、接管、进程监视和模拟分流均由调用方显式启动。**进入 TUN 的数据包需要调用方处理。当前版本未实现连接转发，接管默认流量会中断未处理的连接。** `DIRECT` 和代理出口仅表示决策结果。库不修改系统代理、DNS 或防火墙。
+桌面端和服务端仍为类库。服务端调用方显式启动和停止转发。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 库不修改系统代理、DNS 或防火墙。
 
 ## 构建与测试
 
@@ -16,7 +16,47 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，以及临时回环 TCP、UDP 和 SOCKS5 测试端点。默认测试不读取系统连接表、不启用 ETW，不需要公网、管理员权限、虚拟网卡、VPN 账号或外部代理。
+
+## 启动 TCP 和 UDP 转发
+
+在 Windows 测试虚拟机中准备好下文的 Wintun DLL，以管理员权限运行。以下服务端方法只接管两个文档示例网段。传入本地的有效配置文件路径，取消 `stop` 后等待方法返回。[示例配置](examples/routing.json) 中的地址仅用于演示，实际使用时需换成可达的 SOCKS5 上游。
+
+```csharp
+using System.Net;
+using TunPilot.Network;
+using TunPilot.Routing;
+using TunPilot.Service;
+
+static async Task ForwardAsync(string rulesFile, CancellationToken stop)
+{
+    var engine = RoutingEngine.FromFile(rulesFile);
+    using var adapter = WintunAdapter.Create("TunPilot-Lab");
+    adapter.StartSession();
+    var config = new TunNetworkConfiguration
+    {
+        Addresses = [new(IPAddress.Parse("192.0.2.1"), 30), new(IPAddress.Parse("2001:db8:5::1"), 126)],
+        Routes = [IPNetwork.Parse("198.51.100.0/24"), IPNetwork.Parse("2001:db8:7::/120")]
+    };
+    await using var session = await WindowsForwardingSession.StartAsync(
+        adapter, config, engine, cancellationToken: stop);
+    await session.Completion;
+}
+```
+
+[WindowsForwardingSession](src/TunPilot.Service/WindowsForwardingSession.cs) 需要已启动、尚未配置网络的自有会话。启动前先[解析代理域名](src/TunPilot.Dns/ProxyAddressBook.cs)，随后启动归属监视并应用配置。运行期间由转发器独占读包，请勿并行读包、重新配置或停止网卡。取消令牌或 `DisposeAsync()` 会停止转发，等待连接关闭并恢复网络。读取出错也会执行清理，错误通过 `Completion` 和异步释放报告。网卡和驱动会话仍由调用方释放。
+
+| 出口 | TCP | UDP |
+| --- | --- | --- |
+| `DIRECT` | 连接原目标 IP 和端口 | 使用仅接收原目标回包的已连接套接字 |
+| SOCKS5 | 完成 `CONNECT` 后再向本机确认握手 | 每个五元组建立一个 `UDP ASSOCIATE`，保持控制连接并核对中继和原目标 |
+| `REJECT` | 回复 RST | 丢弃数据报 |
+
+- [转发器](src/TunPilot.Network/Forwarding/TunForwarder.cs) 按协议、两端地址和端口识别连接，首次观测时查询归属并分流。已有连接保留原出口，规则重载影响后续新连接。Windows 服务端每次复用 UDP 直连发送前都会重新查询绑定。发现重新绑定或归属不再唯一时，关闭原关联并按当前数据报重新分流。包中没有应用域名，自动转发不做 DNS 关联或域名嗅探。
+- [出口连接器](src/TunPilot.Proxy/OutboundConnector.cs) 仅支持无认证 SOCKS5。代理连接、握手或中继失败时不会改走直连。代理域名在接管期间使用启动时的解析结果。中继应返回与控制连接同族的 IP、通配地址或已预解析的同族主机名。新增代理域名或地址变更时，停止后重新启动转发。
+- [Windows 出口选路](src/TunPilot.Network/Windows/WindowsSocketRouting.cs) 为直连、代理控制连接和 UDP 中继分别绑定源地址和非本隧道的发送接口。系统首选本隧道时，从其他可用接口按最长前缀和路由、接口的合计跃点数选择。无路径则连接失败，无需为每个直连目标修改路由。`ExcludedRoutes` 仍可用于让整台机器的指定目的流量绕过接管。
+- `ForwardingOptions` 默认允许同时 1024 条连接，每条最多排队 64 个包。建立超时 10 秒，TCP 空闲 10 分钟，UDP 空闲 60 秒。可从 `session.Forwarder` 查看 `ActiveConnections`、`DirectConnections`、`ProxiedConnections`、`RejectedConnections`、`FailedConnections`、`DroppedPackets` 和 `LastError`。单条连接失败不停止其他连接。
+- [本机 TCP 处理](src/TunPilot.Network/Forwarding/TcpFlow.cs) 支持分段、累计确认、重传和双向半关闭。单段数据最多 1200 字节，未协商窗口缩放或 SACK，乱序数据依靠发送方重传。[回包](src/TunPilot.Network/Forwarding/TransportPacket.cs) 重新计算校验和。转发器不处理实际 IP 分片、SOCKS5 UDP 分片、组播、网卡子网广播、IPv6 链路本地地址和 ICMP。超过 Wintun 单包上限的返回数据报会被丢弃。
 
 ## Wintun 网卡与会话
 
@@ -106,6 +146,29 @@ if ($LASTEXITCODE) { throw 'Wintun verification failed' }
 & "$app/InspectWintun.exe" --verify-takeover
 if ($LASTEXITCODE) { throw 'Traffic takeover verification failed' }
 ```
+
+### 在虚拟机中验证 v0.7 转发
+
+完成上面的压缩包校验和解压后，在同一台虚拟机的管理员 PowerShell 中执行。可以独立运行这一项，无需先执行 `--verify-takeover`。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$app = 'artifacts/InspectForwarding'
+dotnet publish examples/InspectForwarding.cs -c Release --self-contained false -o $app
+if ($LASTEXITCODE) { throw 'Publish failed' }
+Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
+Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app/Wintun-LICENSE.txt"
+& "$app/InspectForwarding.exe" --verify-forwarding
+if ($LASTEXITCODE) { throw 'Forwarding verification failed' }
+```
+
+[转发验证程序](examples/InspectForwarding.cs) 只使用虚拟机内的临时网卡和回环服务，无需公网或代理账号。请确保 `192.0.2.0/30`、`2001:db8:5::/126`、`198.51.100.0/24`、`2001:db8:7::/120` 可用。第二张网卡模拟上游网络，接管网卡只引入到 `198.51.100.2` 和 `2001:db8:7::2` 的主机路由。程序不接管默认流量。
+
+1. 将本进程完整路径加入白名单，核对直连经上游网卡到达响应服务。重载规则关闭白名单，在空闲超时前重新绑定原 UDP 端口，核对同一五元组及其他新连接改经本机 SOCKS5 测试端点。
+2. 每个出口分别验证双栈 TCP 的双向大载荷和半关闭，以及 UDP 的三个不同长度数据报（含空数据报）。测试端会核对 SOCKS5 命令、目标、UDP 封装和控制连接关闭。
+3. 核对 `REJECT`、四条直连、四条代理和直连独占上游路径。停止时等待全部连接退出并恢复配置。退出码 0 表示通过。出现异常时核对两张临时网卡及主机路由已消失，必要时恢复虚拟机检查点。
+
+### 网卡、收发与接管验证说明
 
 [验证程序](examples/InspectWintun.cs) 使用随机网卡名连续验证两轮。每轮检查按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。仅验证生命周期时改用 `--verify`。没有指定有效选项时不会加载驱动。
 
@@ -234,7 +297,7 @@ foreach (var id in new[] { child, standalone })
 | `NETWORK` | `TCP` 或 `UDP`，忽略大小写 |
 | `MATCH` | 接收所有剩余连接，省略 `value` |
 
-连接必须包含 TCP 或 UDP 协议、目标端口，以及目标 IP 和域名中的至少一项。缺少某项信息时跳过依赖该信息的规则。例如只提供域名时会跳过 `IP-CIDR`。UDP 和 IPv6 可参与规则匹配，实际转发能力尚未实现。
+连接必须包含 TCP 或 UDP 协议、目标端口，以及目标 IP 和域名中的至少一项。缺少某项信息时跳过依赖该信息的规则。例如只提供域名时会跳过 `IP-CIDR`，只拿到 TUN 包时会跳过域名规则。
 
 使用 `FromJson` 可从字符串创建引擎。调用 `ReloadFile` 或 `ReloadJson` 时，引擎会先校验并编译完整配置，再一次性替换白名单、普通规则和出口。后续 `Route` 调用按新配置重新判断继承，已返回的决策不变。读取失败会抛出文件访问异常，配置错误会抛出 `JsonException`，可通过 `Path` 定位出错字段。失败后继续使用上一份有效配置。重载由调用方触发，没有后台文件监控。
 
@@ -245,13 +308,13 @@ foreach (var id in new[] { child, standalone })
 | 项目 | 职责 |
 | --- | --- |
 | [TunPilot.Desktop](src/TunPilot.Desktop/) | Windows 桌面端，编辑配置、展示状态 |
-| [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属查询与分流决策，管理监视器生命周期 |
+| [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属、分流与出口，管理转发会话生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、双栈地址与路由、接管与恢复、IP 包收发与解析、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
+| [TunPilot.Network](src/TunPilot.Network/) | Wintun、双栈地址与路由、接管与恢复、IP 包收发、TCP/UDP 转发、出口接口选择、Windows 进程监视和连接归属 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
-| [TunPilot.Dns](src/TunPilot.Dns/) | DNS 解析、缓存和域名关联 |
-| [TunPilot.Proxy](src/TunPilot.Proxy/) | 代理上游连接和出站转发 |
+| [TunPilot.Dns](src/TunPilot.Dns/) | 接管前解析代理域名并保存地址快照 |
+| [TunPilot.Proxy](src/TunPilot.Proxy/) | DIRECT 和无认证 SOCKS5 的 TCP 连接及 UDP 关联 |
 | [TunPilot.Tests](tests/TunPilot.Tests/) | 核心模块和通信契约的自动化测试 |
 
 桌面端只引用 IPC。服务端引用 IPC、Core 和四个功能模块。Network、Routing、Dns、Proxy 分别依赖 Core，彼此独立。Core 和 IPC 均无项目依赖。
