@@ -14,6 +14,8 @@ public sealed class RoutingEngine
     /// <summary>当前配置的代理快照，用于接管流量前解析上游地址。</summary>
     public IReadOnlyList<Outbound.Socks5> Proxies => _snapshot.Proxies;
 
+    public DnsPolicy Dns => _snapshot.Dns;
+
     public static RoutingEngine FromJson(string json) => new(json);
 
     public static RoutingEngine FromFile(string path) => FromJson(File.ReadAllText(path));
@@ -62,9 +64,37 @@ public sealed class RoutingEngine
             if (rule.Decision.RuleType is "DOMAIN" or "DOMAIN-SUFFIX")
                 domainRule = true;
             if (rule.Matches(connection))
-                return rule.Decision;
+                return ApplyPolicy(rule.Decision, snapshot.Dns, connection);
         }
 
         throw new UnreachableException("通过校验的规则表必须以 MATCH 结尾。");
+    }
+
+    private static RoutingDecision ApplyPolicy(RoutingDecision decision, DnsPolicy dns, ConnectionMetadata connection)
+    {
+        if (decision.Outbound is not Outbound.Socks5 proxy)
+            return decision;
+
+        var protocol = connection.Protocol;
+        var family = connection.AddressFamily;
+        if (connection.DestinationPort == 53)
+        {
+            if (dns.Mode == "Reject")
+                return decision with { Outbound = Outbound.Reject, Reason = "DNS 策略拒绝。" };
+            if (dns.Server is { } server)
+            {
+                protocol = ProtocolType.Tcp;
+                family = server.AddressFamily;
+                decision = decision with { Outbound = new Outbound.DnsTcp(proxy, server) };
+            }
+        }
+        if (family is { } addressFamily && proxy.Capabilities?.Allows(protocol, addressFamily) == false)
+            return decision with
+            {
+                Outbound = Outbound.Reject,
+                Reason = "出口未启用所需协议和地址族。",
+                CapabilityDenied = true
+            };
+        return decision;
     }
 }

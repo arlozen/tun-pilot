@@ -18,6 +18,7 @@ public sealed record RoutingDecision(
     string Reason)
 {
     public RoutingDecisionSource Source { get; init; } = RoutingDecisionSource.Rule;
+    public bool CapabilityDenied { get; init; }
 
     /// <summary>继承时到命中祖先的距离。父进程为 1，祖父进程为 2，未继承为 0。</summary>
     public int AncestorDepth { get; init; }

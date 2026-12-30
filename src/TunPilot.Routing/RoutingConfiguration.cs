@@ -8,7 +8,9 @@ using TunPilot.Core;
 namespace TunPilot.Routing;
 
 internal sealed record RoutingSnapshot(DirectAppMatcher DirectApps, CompiledRule[] Rules,
-    IReadOnlyList<Outbound.Socks5> Proxies);
+    IReadOnlyList<Outbound.Socks5> Proxies, DnsPolicy Dns);
+
+public sealed record DnsPolicy(string Mode, IPAddress? Server);
 
 internal static class RoutingConfiguration
 {
@@ -16,7 +18,10 @@ internal static class RoutingConfiguration
     {
         public Proxy?[] Outbounds { get; init; } = [];
         public DirectAppRule?[] DirectApps { get; init; } = [];
+        public DnsOptions Dns { get; init; } = new("Observe");
     }
+
+    private sealed record DnsOptions(string Mode, string? Server = null);
 
     private sealed record Proxy(string Name, string Type, string Host, int Port)
     {
@@ -66,7 +71,20 @@ internal static class RoutingConfiguration
             rules[i] = CompiledRule.Create(i, type, rule.Value, outbound);
         }
 
-        return new RoutingSnapshot(directApps, rules, Array.AsReadOnly(outbounds.Values.OfType<Outbound.Socks5>().ToArray()));
+        return new RoutingSnapshot(directApps, rules, Array.AsReadOnly(outbounds.Values.OfType<Outbound.Socks5>().ToArray()),
+            LoadDns(config.Dns));
+    }
+
+    private static DnsPolicy LoadDns(DnsOptions options)
+    {
+        if (options.Mode is "Observe" or "Reject" && options.Server is null)
+            return new(options.Mode, null);
+        if (options.Mode != "ProxyTcp" || options.Server is null || !TryParseAddress(options.Server, out var ip) ||
+            ip.Equals(IPAddress.Any) || ip.Equals(IPAddress.IPv6Any) || ip.IsIPv4MappedToIPv6 ||
+            ip.IsIPv6Multicast || ip.IsIPv6LinkLocal ||
+            ip.AddressFamily == AddressFamily.InterNetwork && ip.GetAddressBytes()[0] >= 224)
+            throw Invalid("$.dns", "Observe 和 Reject 不能指定上游，ProxyTcp 需要单播 IP 地址 server。");
+        return new(options.Mode, ip);
     }
 
     private static Dictionary<string, Outbound> LoadOutbounds(Proxy?[] proxies)

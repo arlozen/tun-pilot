@@ -32,6 +32,11 @@ internal sealed class RecentHistory<T>
 internal sealed class RouteHistory
 {
     private readonly RecentHistory<RouteEvent> _events = new();
+    private long _denied, _udpDenied, _ipv6Denied;
+
+    public long CapabilityDenied => Interlocked.Read(ref _denied);
+    public long UdpDenied => Interlocked.Read(ref _udpDenied);
+    public long Ipv6Denied => Interlocked.Read(ref _ipv6Denied);
 
     public RouteEvent[] Read() => _events.Read();
 
@@ -39,8 +44,21 @@ internal sealed class RouteHistory
         engine.Plan(metadata, (decision, sniffed) =>
         {
             var source = sniffed ? "Sniffed" : metadata.Domain is not null ? "Dns" : "None";
+            if (decision.CapabilityDenied)
+            {
+                Interlocked.Increment(ref _denied);
+                if (metadata.Protocol == System.Net.Sockets.ProtocolType.Udp)
+                    Interlocked.Increment(ref _udpDenied);
+                if (metadata.AddressFamily == System.Net.Sockets.AddressFamily.InterNetworkV6)
+                    Interlocked.Increment(ref _ipv6Denied);
+            }
             _events.Add(new(DateTimeOffset.UtcNow, metadata.Protocol.ToString(), metadata.DestinationPort,
                 owner.ToString(), source, decision.Source.ToString(), decision.RuleIndex, decision.RuleType,
-                decision.Outbound is Outbound.Socks5 ? "SOCKS5" : decision.Outbound.Name));
+                decision.Outbound switch
+                {
+                    Outbound.Socks5 => "SOCKS5",
+                    Outbound.DnsTcp => "DNS-TCP",
+                    _ => decision.Outbound.Name
+                }));
         });
 }

@@ -173,6 +173,27 @@ static async Task ForwardAsync(string rulesFile, CancellationToken stop)
 
 **名称由客户端提供，不能证明服务器身份。** 程序不解密 TLS，ECH 只能看到可能存在的外层名称。HTTPS 内的 Host、HTTP/2 头、QUIC 和同一连接的后续请求不会触发重新分流。对必须限制的目标应同时考虑 IP、进程及规则顺序。
 
+## 仅支持 IPv4 TCP 的代理
+
+以 Mint-Astrill 上的 TCP 代理为例，可以将完整配置的 `routing` 替换为下方对象。将示例地址替换为可用的代理和 DNS 服务器。要学习代理 DNS 的应答，请将实际 DNS 上游加入顶层 `trustedDnsServers`。
+
+```json
+{
+  "outbounds": [
+    { "name": "ASTRILL", "type": "socks5", "host": "192.0.2.20", "port": 1080,
+      "capabilities": { "tcp4": true, "udp4": false, "tcp6": false, "udp6": false } }
+  ],
+  "dns": { "mode": "ProxyTcp", "server": "198.51.100.53" },
+  "directApps": [],
+  "rules": [{ "type": "MATCH", "outbound": "ASTRILL" }]
+}
+```
+
+1. 白名单及继承优先。普通规则按原目标匹配，显式 `REJECT` 仍拒绝。要使用另一个 UDP 代理，可在 `MATCH` 前添加 `NETWORK` 规则。按地址族选择代理可用 `IP-CIDR`。这些规则同样会匹配 DNS，如需单独选代理，请将 `DST-PORT` 为 `53` 的规则排在前面。
+2. 只有选中代理的 53 端口连接应用 `routing.dns`。省略或设为 `{"mode":"Observe"}` 时使用原协议和原服务器。`{"mode":"Reject"}` 拒绝代理 DNS。`ProxyTcp` 必须指定单播 IP，使用所选代理连接该 IP 的 TCP 53。原生 TCP DNS 保留字节流。每个 UDP 问题重新分流，独立建立一条 TCP 连接，按原目标回包。关联按实际服务器判断信任。
+3. [UDP DNS 转 TCP](src/TunPilot.Dns/DnsTcpExchange.cs) 保留原查询，检查单问题 IN 报文、事务 ID、名称、类型和应答边界。UDP 应答上限默认 512 字节，EDNS 声明限制在 512 到 1232 字节，超出时只返回带 TC 的问题。无效报文或转发失败时没有直连重试。上游通过 TCP 传输明文 DNS。
+4. 最后按实际出口协议与目标地址族检查能力。示例中代理 UDP 和 IPv6 业务将被拒绝，转换后的 DNS 使用 IPv4 TCP，可查询 AAAA。浏览器是否改用 TCP 取决于应用。修改能力与 DNS 转发策略可以重载。未进入 TUN 的流量不受策略约束，只有 IPv4 路由无法阻止 IPv6 绕行。程序不改系统 DNS，也不转换 DoH 或 DoT。
+
 ## DNS 解析、关联与域名分流
 
 要使用 DNS 关联，应让应用的 DNS 查询和访问目标的连接都经过本次接管。上例的 `198.51.100.53` 是文档示例地址，请替换为可达的 DNS 服务器并确保它落在接管路由内。指定 `trustedDnsServers` 只限制从哪些服务器学习域名，**不会设置系统 DNS，也不会向这些地址重定向流量**。省略或传 `null` 时观察所有经过隧道的 TCP、UDP 53 端口，传 `[]` 关闭自动关联，仍可嗅探 TCP。建议明确指定可信服务器。

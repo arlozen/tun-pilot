@@ -1,3 +1,4 @@
+using System.Net;
 using System.Net.Sockets;
 
 namespace TunPilot.Core;
@@ -37,6 +38,7 @@ public abstract record Outbound(string Name)
     public static Outbound Reject { get; } = new BuiltIn("REJECT");
 
     private sealed record BuiltIn(string Name) : Outbound(Name);
+    public sealed record DnsTcp(Socks5 Proxy, IPAddress Server) : Outbound(Proxy.Name);
     public sealed record Socks5(string Name, string Host, int Port) : Outbound(Name)
     {
         /// <summary>未声明时按原有行为尝试建连，不代表已验证支持。</summary>

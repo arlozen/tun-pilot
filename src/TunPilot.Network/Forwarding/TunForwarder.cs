@@ -46,6 +46,7 @@ public sealed class TunForwarder
     private long _uploaded, _downloaded;
     private volatile string? _lastProxyAttempt;
     private long _tlsSni, _httpHost, _sniffFallbacks;
+    private long _dnsConverted, _dnsFailures, _dnsTcpConnections;
     private volatile Exception? _lastError;
 
     public int ActiveConnections { get { lock (_gate) return _flows.Count; } }
@@ -79,6 +80,13 @@ public sealed class TunForwarder
     public long HttpHostConnections => Interlocked.Read(ref _httpHost);
     public long SniffFallbacks => Interlocked.Read(ref _sniffFallbacks);
     public Exception? LastError => _lastError;
+    public long ConvertedDnsQueries => Interlocked.Read(ref _dnsConverted);
+    public long FailedDnsQueries => Interlocked.Read(ref _dnsFailures);
+    public long ProxyDnsTcpConnections => Interlocked.Read(ref _dnsTcpConnections);
+
+    public Func<Outbound.Socks5, IPAddress, ReadOnlyMemory<byte>, CancellationToken, ValueTask<byte[]>>?
+        ExchangeDns { get; init; }
+    public Func<ProtocolType, IPAddress, int, IFlowObserver?>? ObserveDns { get; init; }
 
     public TunForwarder(Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> route,
         IOutboundConnector connector, ForwardingOptions? options = null,
@@ -201,7 +209,10 @@ public sealed class TunForwarder
                 lifetime.CancelAfter(_options.ConnectTimeout);
                 var plan = await _route(key, lifetime.Token);
                 string? domain = null;
-                var observer = new TrafficObserver(this, _observe?.Invoke(key));
+                // 53 端口不嗅探。关联时校验实际递交查询的服务器，回包仍使用应用原目标。
+                var server = (plan.Fallback as Outbound.DnsTcp)?.Server ?? key.RemoteAddress;
+                var observer = new TrafficObserver(this, ObserveDns is null ? _observe?.Invoke(key)
+                    : ObserveDns(key.Protocol, server, key.RemotePort));
                 if (key.Protocol == ProtocolType.Tcp && key.RemotePort != 53 &&
                     _options.EnableDomainSniffing && plan.ByDomain is not null)
                 {
@@ -230,12 +241,31 @@ public sealed class TunForwarder
                         send(tcp?.Reset() ?? first.Reset(key));
                     return;
                 }
+                if (outbound is Outbound.DnsTcp dns)
+                {
+                    if (key.RemotePort != 53)
+                        throw new InvalidOperationException("DNS 策略仅允许端口 53。");
+                    if (key.Protocol == ProtocolType.Udp)
+                    {
+                        await ConvertDnsAsync(key, first, dns, observer, send, lifetime.Token, stop);
+                        // 下一个问题可能来自重绑的应用，重新确定归属并应用当前规则。
+                        lifetime.CancelAfter(_options.UdpIdleTimeout);
+                        try { first = await input.ReadAsync(lifetime.Token); }
+                        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+                        key = first.Datagram!;
+                        continue;
+                    }
+                    outbound = dns.Proxy;
+                    target = new(dns.Server, 53);
+                }
                 dialingProxy = outbound is Outbound.Socks5;
                 if (key.Protocol == ProtocolType.Tcp)
                 {
                     using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
                     dialingProxy = false;
                     CountOpen(outbound);
+                    if (plan.Fallback is Outbound.DnsTcp)
+                        Interlocked.Increment(ref _dnsTcpConnections);
                     lifetime.CancelAfter(_options.TcpIdleTimeout);
                     tcp ??= new TcpFlow(key, first, send, observer);
                     await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
@@ -270,6 +300,27 @@ public sealed class TunForwarder
                 catch (Exception resetError) { _lastError = resetError; }
             }
         }
+    }
+
+    private async Task ConvertDnsAsync(ConnectionKey key, TransportPacket packet, Outbound.DnsTcp dns,
+        TrafficObserver observer, Action<byte[]> send, CancellationToken token, CancellationToken stop)
+    {
+        var exchange = ExchangeDns ?? throw new InvalidOperationException("未配置 DNS 转发。");
+        observer.Sent(packet.Payload.Span);
+        byte[] answer;
+        try
+        {
+            answer = await exchange(dns.Proxy, dns.Server, packet.Payload, token);
+        }
+        catch when (!stop.IsCancellationRequested)
+        {
+            Interlocked.Increment(ref _dnsFailures);
+            throw;
+        }
+        CountOpen(dns.Proxy);
+        Interlocked.Increment(ref _dnsConverted);
+        observer.Received(answer);
+        send(TransportPacket.Udp(key, answer));
     }
 
     private void CountOpen(Outbound outbound)
