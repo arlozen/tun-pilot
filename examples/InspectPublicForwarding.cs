@@ -9,19 +9,24 @@ using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text.Json;
+using TunPilot.Core;
+using TunPilot.Dns;
 using TunPilot.Network;
+using TunPilot.Proxy;
 using TunPilot.Routing;
 using TunPilot.Service;
 
 using var identity = WindowsIdentity.GetCurrent();
-if (args is not ["--verify-public", var host, var portText] ||
+if (args is not ["--verify-public" or "--verify-domains", var host, var portText] ||
     !IPAddress.TryParse(host, out var proxy) || !ushort.TryParse(portText, out var port) || port == 0 ||
     !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
 {
-    Console.Error.WriteLine("仅在测试虚拟机管理员终端运行 InspectPublicForwarding.exe --verify-public <SOCKS5 IP> <端口>。");
+    Console.Error.WriteLine("仅在测试虚拟机管理员终端运行 InspectPublicForwarding.exe --verify-public 或 --verify-domains，后接 SOCKS5 IP 和端口。");
     return 2;
 }
 
+bool domains = args[0] == "--verify-domains";
+var dnsServer = new IPEndPoint(IPAddress.Parse("198.51.100.53"), 53);
 var https = new IPEndPoint(IPAddress.Parse("1.1.1.1"), 443);
 var stun = new IPEndPoint(IPAddress.Parse("162.159.207.0"), 3478);
 var local = IPAddress.Parse("192.0.2.1");
@@ -30,6 +35,22 @@ using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
 try
 {
     var original = await CheckAsync(null, null, false);
+    if (domains)
+        await VerifyDomainsAsync();
+    else
+        await VerifySessionAsync(null);
+    stage = "恢复后";
+    await CheckAsync(original, null, false);
+    return 0;
+}
+catch (Exception error)
+{
+    Console.Error.WriteLine($"{stage}，{error.GetType().Name}，{error.Message}");
+    return 1;
+}
+
+async Task VerifySessionAsync(Func<DnsAssociationCache, Task>? resolve)
+{
     stage = "启动接管";
     using (var adapter = WintunAdapter.Create($"TunPilot-Verify-Public-{Guid.NewGuid():N}"))
     {
@@ -37,20 +58,37 @@ try
         var config = new TunNetworkConfiguration
         {
             Addresses = [new(local, 30)],
-            Routes = [new(https.Address, 32), new(stun.Address, 32)]
+            Routes = domains ? [new(https.Address, 32), new(stun.Address, 32), new(dnsServer.Address, 32)]
+                : [new(https.Address, 32), new(stun.Address, 32)]
         };
-        var engine = RoutingEngine.FromJson(Rules(true));
-        var session = await WindowsForwardingSession.StartAsync(adapter, config, engine, cancellationToken: timeout.Token);
+        var engine = RoutingEngine.FromJson(Rules(!domains));
+        var session = await WindowsForwardingSession.StartAsync(adapter, config, engine, cancellationToken: timeout.Token,
+            trustedDnsServers: [dnsServer.Address]);
         var forwarder = session.Forwarder;
         await using (session)
         {
             try
             {
+                if (resolve is not null)
+                {
+                    stage = "未解析时 IP-CIDR 拒绝";
+                    await CheckRejectAsync(forwarder);
+                    engine.ReloadJson(Rules(true));
+                    stage = "公网 DNS";
+                    await resolve(session.Dns);
+                    Require(forwarder.DirectConnections == 3, "三条 DNS 查询没有走接管网卡。");
+                }
                 stage = "DIRECT";
                 await CheckAsync((local, local), forwarder, false);
                 engine.ReloadJson(Rules(false));
-                stage = "SOCKS5";
+                stage = domains ? "DOMAIN 和 DOMAIN-SUFFIX → SOCKS5" : "SOCKS5";
                 await CheckAsync((local, local), forwarder, true);
+                if (domains)
+                {
+                    engine.ReloadJson(Rules(false, rejectDomains: true));
+                    stage = "域名规则重载后拒绝";
+                    await CheckRejectAsync(forwarder);
+                }
             }
             finally
             {
@@ -63,41 +101,68 @@ try
         Require(session.Completion.IsCompletedSuccessfully && !adapter.HasNetworkChanges &&
             forwarder.ActiveConnections == 0 && forwarder.FailedConnections == 0, "存在异常连接或接管配置残留。");
     }
-    stage = "恢复后";
-    await CheckAsync(original, null, false);
-    return 0;
-}
-catch (Exception error)
-{
-    Console.Error.WriteLine($"{stage}，{error.GetType().Name}，{error.Message}");
-    return 1;
 }
 
-string Rules(bool direct) => JsonSerializer.Serialize(new
+string Rules(bool direct, bool rejectDomains = false)
 {
-    directApps = new[] { new { type = "PROCESS-PATH", value = Environment.ProcessPath, enabled = direct } },
-    outbounds = new[] { new { name = "LAB", type = "socks5", host = proxy.ToString(), port } },
-    // 即使有其他应用同时访问测试地址，也不把它的连接交给测试代理。
-    rules = new object[]
+    var rules = new List<object>();
+    if (domains)
     {
-        new { type = "PROCESS-PATH", value = Environment.ProcessPath, outbound = "LAB" },
-        new { type = "IP-CIDR", value = "0.0.0.0/0", outbound = "REJECT" },
-        new { type = "MATCH", outbound = "LAB" }
+        string outbound = rejectDomains ? "REJECT" : "LAB";
+        rules.Add(new { type = "DOMAIN", value = "one.one.one.one", outbound });
+        rules.Add(new { type = "DOMAIN-SUFFIX", value = "cloudflare.com", outbound });
     }
-});
+    // 对照组使用相反的进程或 IP 规则，缺少域名时不能误通过。
+    if (!domains || rejectDomains)
+        rules.Add(new { type = "PROCESS-PATH", value = Environment.ProcessPath, outbound = "LAB" });
+    rules.Add(new { type = "IP-CIDR", value = "0.0.0.0/0", outbound = "REJECT" });
+    rules.Add(new { type = "MATCH", outbound = "LAB" });
+    return JsonSerializer.Serialize(new
+    {
+        directApps = new[] { new { type = "PROCESS-PATH", value = Environment.ProcessPath, enabled = direct } },
+        outbounds = new[] { new { name = "LAB", type = "socks5", host = proxy.ToString(), port } },
+        rules
+    });
+}
+
+async Task CheckRejectAsync(TunForwarder forwarder)
+{
+    using var step = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+    step.CancelAfter(TimeSpan.FromSeconds(8));
+    long direct = forwarder.DirectConnections, socks = forwarder.ProxiedConnections;
+    long rejected = forwarder.RejectedConnections;
+    using var tcp = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
+    try
+    {
+        await tcp.ConnectAsync(https, step.Token);
+        throw new InvalidDataException("TCP 仍可连接。");
+    }
+    catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionRefused) { }
+    Require(forwarder.RejectedConnections > rejected, "TCP 拒绝计数未增加。");
+    rejected = forwarder.RejectedConnections;
+    using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    udp.Connect(stun);
+    await udp.SendAsync(StunRequest(), SocketFlags.None, step.Token);
+    while (forwarder.RejectedConnections == rejected)
+        await Task.Delay(10, step.Token);
+    Require(forwarder.DirectConnections == direct && forwarder.ProxiedConnections == socks &&
+        forwarder.FailedConnections == 0, "拒绝时意外打开了出口或发生错误。");
+    Console.WriteLine($"{stage}，TCP 和 UDP 均未打开出口。");
+}
 
 async Task<(IPAddress Tcp, IPAddress Udp)> CheckAsync((IPAddress Tcp, IPAddress Udp)? expected,
     TunForwarder? forwarder, bool proxied)
 {
     long direct = forwarder?.DirectConnections ?? 0;
     long socks = forwarder?.ProxiedConnections ?? 0;
+    long rejected = forwarder?.RejectedConnections ?? 0;
     void CheckRoute(int count)
     {
         if (forwarder is null)
             return;
         Require(forwarder.DirectConnections == direct + (proxied ? 0 : count) &&
             forwarder.ProxiedConnections == socks + (proxied ? count : 0) &&
-            forwarder.FailedConnections == 0 && forwarder.RejectedConnections == 0, "出口计数不符。");
+            forwarder.FailedConnections == 0 && forwarder.RejectedConnections == rejected, "出口计数不符。");
     }
 
     using var step = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
@@ -137,7 +202,8 @@ async Task<IPAddress> HttpsAsync(CancellationToken token)
     };
     using var client = new HttpClient(handler) { MaxResponseContentBufferSize = 65536 };
     client.DefaultRequestHeaders.Accept.ParseAdd("application/dns-json");
-    using var response = await client.GetAsync("https://cloudflare-dns.com/dns-query?name=stun.cloudflare.com&type=A", token);
+    string name = domains ? "one.one.one.one" : "cloudflare-dns.com";
+    using var response = await client.GetAsync($"https://{name}/dns-query?name=stun.cloudflare.com&type=A", token);
     Require(response.StatusCode == HttpStatusCode.OK, $"HTTPS 返回 {(int)response.StatusCode}。");
     using var json = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(token));
     var root = json.RootElement;
@@ -148,12 +214,18 @@ async Task<IPAddress> HttpsAsync(CancellationToken token)
     return ((IPEndPoint)socket.LocalEndPoint!).Address;
 }
 
-static async Task StunAsync(Socket socket, CancellationToken token)
+static byte[] StunRequest()
 {
     byte[] request = new byte[20];
     request[1] = 1; // Binding Request
     BinaryPrimitives.WriteUInt32BigEndian(request.AsSpan(4), 0x2112A442);
     RandomNumberGenerator.Fill(request.AsSpan(8));
+    return request;
+}
+
+static async Task StunAsync(Socket socket, CancellationToken token)
+{
+    byte[] request = StunRequest();
     await socket.SendAsync(request, SocketFlags.None, token);
     byte[] reply = new byte[2048];
     int size = await socket.ReceiveAsync(reply, SocketFlags.None, token);
@@ -183,4 +255,122 @@ static void Require(bool ok, string message)
 {
     if (!ok)
         throw new InvalidDataException(message);
+}
+
+async Task VerifyDomainsAsync()
+{
+    // 上游网卡只把测试服务器的 53 端口交给回环转发端。应用发出的原始 DNS 消息经 HTTPS 查询公网。
+    stage = "启动 DNS 测试网卡";
+    using var stop = CancellationTokenSource.CreateLinkedTokenSource(timeout.Token);
+    using var tcp = new TcpListener(IPAddress.Loopback, 0);
+    tcp.Start();
+    using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+    using var upstream = WintunAdapter.Create($"TunPilot-Verify-Dns-{Guid.NewGuid():N}");
+    upstream.StartSession();
+    upstream.ConfigureNetwork(new TunNetworkConfiguration
+    {
+        Addresses = [new(IPAddress.Parse("198.51.100.1"), 24)]
+    }, stop.Token);
+    var peer = new TunForwarder((key, _) => ValueTask.FromResult(
+        key.RemoteAddress.Equals(dnsServer.Address) && key.RemotePort == dnsServer.Port
+            ? Outbound.Direct : Outbound.Reject),
+        new DnsBridge((IPEndPoint)tcp.LocalEndpoint, (IPEndPoint)udp.Client.LocalEndPoint!));
+    var serving = peer.RunAsync(upstream, stop.Token);
+    try
+    {
+        await VerifySessionAsync(async cache =>
+        {
+            // 查询客户端不持有会话缓存。只有转发器实际观察到问答才会写入关联。
+            var resolver = new DnsResolver(new OutboundConnector());
+            using var client = CreateDohClient();
+            await QueryAsync("one.one.one.one", https.Address, false);
+            await QueryAsync("one.one.one.one", IPAddress.Parse("2606:4700:4700::1111"), false);
+            await QueryAsync("stun.cloudflare.com", stun.Address, true);
+            Require(peer.DirectConnections == 3 && peer.FailedConnections == 0, "DNS 上游计数不符。");
+
+            async Task QueryAsync(string name, IPAddress expected, bool useTcp)
+            {
+                using var step = CancellationTokenSource.CreateLinkedTokenSource(stop.Token);
+                step.CancelAfter(TimeSpan.FromSeconds(12));
+                var query = resolver.ResolveAsync(name, expected.AddressFamily, dnsServer, Outbound.Direct, useTcp, step.Token);
+                var relay = RelayDnsAsync(client, tcp, udp, useTcp, step.Token);
+                await Task.WhenAll(query, relay);
+                var addresses = await query;
+                Require(addresses.Contains(expected) && addresses.All(ip => cache.Lookup(ip) == name),
+                    $"{name} 的公网答案或 TUN 域名关联不符。");
+                Console.WriteLine($"DNS {(useTcp ? "TCP" : "UDP")} {name} {expected.AddressFamily} " +
+                    $"公网应答及 {addresses.Count} 个地址的关联通过。");
+            }
+        });
+    }
+    finally
+    {
+        stop.Cancel();
+        await serving;
+    }
+    upstream.RestoreNetwork();
+    Require(peer.ActiveConnections == 0 && peer.FailedConnections == 0 && !upstream.HasNetworkChanges,
+        "DNS 上游未正常关闭。");
+}
+
+static HttpClient CreateDohClient()
+{
+    var handler = new SocketsHttpHandler
+    {
+        UseProxy = false,
+        AllowAutoRedirect = false,
+        ConnectCallback = async (_, token) =>
+        {
+            // 使用接管网段之外的固定上游，保留 URL 中的主机名验证证书。
+            var socket = await new OutboundConnector().ConnectTcpAsync(Outbound.Direct,
+                new IPEndPoint(IPAddress.Parse("1.0.0.1"), 443), token);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+    };
+    var client = new HttpClient(handler) { MaxResponseContentBufferSize = ushort.MaxValue };
+    client.DefaultRequestHeaders.Accept.ParseAdd("application/dns-message");
+    return client;
+}
+
+static async Task RelayDnsAsync(HttpClient client, TcpListener tcp, UdpClient udp, bool useTcp, CancellationToken token)
+{
+    if (useTcp)
+    {
+        using var connection = await tcp.AcceptTcpClientAsync(token);
+        using var stream = connection.GetStream();
+        byte[] prefix = new byte[2];
+        await stream.ReadExactlyAsync(prefix, token);
+        byte[] query = new byte[BinaryPrimitives.ReadUInt16BigEndian(prefix)];
+        await stream.ReadExactlyAsync(query, token);
+        byte[] reply = await ExchangeAsync(query);
+        BinaryPrimitives.WriteUInt16BigEndian(prefix, checked((ushort)reply.Length));
+        await stream.WriteAsync(prefix, token);
+        await stream.WriteAsync(reply, token);
+    }
+    else
+    {
+        var request = await udp.ReceiveAsync(token);
+        await udp.SendAsync(await ExchangeAsync(request.Buffer), request.RemoteEndPoint, token);
+    }
+
+    async Task<byte[]> ExchangeAsync(byte[] query)
+    {
+        using var content = new ByteArrayContent(query);
+        content.Headers.ContentType = new("application/dns-message");
+        using var response = await client.PostAsync("https://cloudflare-dns.com/dns-query", content, token);
+        response.EnsureSuccessStatusCode();
+        Require(response.Content.Headers.ContentType?.MediaType == "application/dns-message", "DoH 响应类型无效。");
+        return await response.Content.ReadAsByteArrayAsync(token);
+    }
+}
+
+sealed class DnsBridge(IPEndPoint tcp, IPEndPoint udp) : IOutboundConnector
+{
+    private readonly OutboundConnector _local = new();
+
+    public ValueTask<Socket> ConnectTcpAsync(Outbound outbound, IPEndPoint target, CancellationToken token) =>
+        _local.ConnectTcpAsync(outbound, tcp, token);
+
+    public ValueTask<IUdpAssociation> OpenUdpAsync(Outbound outbound, IPEndPoint target, CancellationToken token) =>
+        _local.OpenUdpAsync(outbound, udp, token);
 }
