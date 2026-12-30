@@ -153,4 +153,4 @@ foreach (var id in new[] { child, standalone })
 
 ## 开发约定
 
-共享编译选项见 [Directory.Build.props](Directory.Build.props)。新增模块或修改引用时，请同步检查[仓库协作约定](AGENTS.md)和上表。真实网络联调由用户手动执行，日常测试应能离线运行。
+共享编译选项见 [Directory.Build.props](Directory.Build.props)。新增模块或修改引用时，请同步检查[仓库协作约定](AGENTS.md)和上表。日常测试应能离线运行。项目虚拟机内可以自动安装驱动和执行真实网络联调，涉及宿主机网络变更的步骤由用户手动执行。
