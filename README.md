@@ -2,9 +2,9 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.4 支持在 Windows 上创建、打开和释放 Wintun 虚拟网卡，启动和停止会话。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
+**v0.5 支持通过 Wintun 收发原始 IPv4 和 IPv6 数据包，解析包头并提取 TCP、UDP 出站连接。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
 
-桌面端和服务端仍为类库。当前版本不配置网卡地址、路由或 DNS，不读取或转发数据包。进程监视和模拟分流仍由调用方显式启动并提供连接端点。`DIRECT` 和代理出口仅表示决策结果。
+桌面端和服务端仍为类库。收发、进程监视和模拟分流均由调用方显式启动。库不会自动配置地址、路由或 DNS，也不会接管系统流量或转发连接。`DIRECT` 和代理出口仅表示决策结果。
 
 ## 构建与测试
 
@@ -16,7 +16,7 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 Wintun 替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
 
 ## Wintun 网卡与会话
 
@@ -26,6 +26,29 @@ dotnet test TunPilot.sln --no-build
 - `Open(name)` 只打开已有 Wintun 网卡。可以用 `Luid` 核对接口身份。释放打开句柄不移除网卡，创建句柄应存活到所有使用者退出。
 - `StartSession()` 默认环形缓冲区容量为 4 MiB，可指定 128 KiB 到 64 MiB 之间的 2 的幂字节数。同一句柄已有活动会话时重复启动会抛出异常。`StopSession()` 可重复调用，停止后可再次启动。
 - `Dispose()` 先结束会话，再关闭句柄。关闭创建句柄会移除网卡，保留驱动包。原生调用失败可通过 `Win32Exception.NativeErrorCode` 诊断。
+
+### 收发和解析 IP 包
+
+方向以隧道程序为准。会话启动后，`TryReceivePacket(out var bytes)` 读出 Windows 发往隧道的一个包，队列为空时立即返回 `false`。`ReceivePacket(cancellationToken)` 会同步等待驱动事件，取消时抛出 `OperationCanceledException`，停止会话或释放网卡也会唤醒等待者。返回的数组由调用方持有，结束会话后仍然可读。
+
+以下示例从已有会话读取一个包。首次看到一条出站连接时，可以把得到的 `ConnectionKey` 交给下文的 `WindowsRoutingMonitor.InspectAsync`。同一连接后续包应复用首次观测时间。读取会消耗队列中的包，示例不转发。
+
+```csharp
+using TunPilot.Network;
+
+static ConnectionKey? ReadConnection(WintunAdapter adapter, CancellationToken cancellationToken)
+{
+    byte[] bytes = adapter.ReceivePacket(cancellationToken);
+    return IpPacket.TryParse(bytes, out var packet)
+        ? packet.GetOutboundConnection(DateTimeOffset.UtcNow)
+        : null;
+}
+```
+
+- [IpPacket.TryParse](src/TunPilot.Network/Packets/IpPacket.cs) 接受恰好一个三层包，不带以太网头。返回的只读视图引用输入缓冲区，使用期间不要修改原始数据。长度不符、头部截断或版本无效时返回 `false`。
+- 支持 IPv4 选项长度、IPv6 逐跳选项、路由、分片、AH、目标选项扩展头，提供地址、协议、端口、ICMP/ICMPv6 类型和代码。TCP 和 UDP 的 `Payload` 从传输层头之后开始。未知协议保留原始载荷。实际分片只提供分片信息和片段数据，不重组、不提取端口。
+- 无端口或任一端口为 0 时不生成连接键。IPv6 包头不携带本机接口作用域。遇到链路本地单播地址时，调用 `GetOutboundConnection` 需通过第二个参数 `ipv6InterfaceIndex` 提供对应的 IPv6 接口索引，否则返回 `null`。
+- `SendPacket(byte[] packet)` 将一个完整的入站包写回 Windows 协议栈。发送前检查结构和 65535 字节上限。解析和发送都不校验或补算校验和，构造或改写包时由调用方处理。发送环已满时抛出 `Win32Exception`，错误码为 111（`ERROR_BUFFER_OVERFLOW`）。
 
 ### 在 Windows 11 x64 测试虚拟机中验证
 
@@ -42,11 +65,19 @@ dotnet publish examples/InspectWintun.cs -c Release --self-contained false -o $a
 if ($LASTEXITCODE) { throw 'Publish failed' }
 Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
 Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app/Wintun-LICENSE.txt"
-& "$app/InspectWintun.exe" --verify
+& "$app/InspectWintun.exe" --verify-packets
 if ($LASTEXITCODE) { throw 'Wintun verification failed' }
 ```
 
-[验证程序](examples/InspectWintun.cs) 使用随机名称连续验证两轮。每轮应看到按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。未指定 `--verify` 时不会加载驱动。
+[验证程序](examples/InspectWintun.cs) 使用随机网卡名连续验证两轮。每轮检查按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。仅验证生命周期时改用 `--verify`。没有指定这两个选项之一时不会加载驱动。
+
+`--verify-packets` 额外在临时网卡的 `ActiveStore` 配置 `192.0.2.1/30` 和 `2001:db8:5::1/126`，系统会生成对应的直连路由。请选择未占用这些网段的双栈测试虚拟机。程序核对到同网段测试地址的路由后，在 IPv4 和 IPv6 上分别验证以下行为。
+
+- 捕获 UDP 数据报，核对五元组和随机载荷，交换地址与端口写回网卡，由原套接字验证回包。
+- 捕获 TCP SYN 并核对五元组，随后取消连接尝试。
+- 捕获带随机载荷的 ICMP 或 ICMPv6 Echo 请求，构造应答后写回网卡，由 `Ping` 核对结果。
+
+双栈验证后还会检查取消读取。所有收发均使用测试网段，不建立到外网的连接。释放临时网卡时一并清理地址和对应路由。
 
 [原生接口](src/TunPilot.Network/Windows/WintunNative.cs) 只从程序目录加载与进程架构匹配的 `wintun.dll`。其他架构请使用压缩包内对应的 DLL。验证程序不修改默认路由、系统代理、DNS 或防火墙。若需移除首次安装的驱动包或异常退出后有设备残留，可恢复测试前的虚拟机检查点。
 
@@ -177,7 +208,7 @@ foreach (var id in new[] { child, standalone })
 | [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属查询与分流决策，管理监视器生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
+| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、IP 包收发与解析、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | DNS 解析、缓存和域名关联 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | 代理上游连接和出站转发 |
