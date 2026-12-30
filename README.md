@@ -168,6 +168,27 @@ if ($LASTEXITCODE) { throw 'Forwarding verification failed' }
 2. 每个出口分别验证双栈 TCP 的双向大载荷和半关闭，以及 UDP 的三个不同长度数据报（含空数据报）。测试端会核对 SOCKS5 命令、目标、UDP 封装和控制连接关闭。
 3. 核对 `REJECT`、四条直连、四条代理和直连独占上游路径。停止时等待全部连接退出并恢复配置。退出码 0 表示通过。出现异常时核对两张临时网卡及主机路由已消失，必要时恢复虚拟机检查点。
 
+### 可选的 IPv4 公网转发验证
+
+仅在有检查点的测试虚拟机中以管理员身份运行。[公网验证程序](examples/InspectPublicForwarding.cs) 会访问 Cloudflare 的 HTTPS 和 STUN 服务，需要一个虚拟机可达、同时支持无认证 `CONNECT` 和 `UDP ASSOCIATE` 的 SOCKS5 上游。请在当前终端把上游 IP 和端口分别赋给 `$proxyIp` 和 `$proxyPort`。宿主机回环地址上监听的代理无法直接通过虚拟机的 `127.0.0.1` 访问。
+
+按前文校验并解压 Wintun 后，从仓库根目录执行。测试期间请避免其他应用访问这两个目的 IP，确保 `192.0.2.0/30` 可用。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$app = 'artifacts/InspectPublicForwarding'
+dotnet publish examples/InspectPublicForwarding.cs -c Release --self-contained false -o $app
+if ($LASTEXITCODE) { throw 'Publish failed' }
+Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
+Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app/Wintun-LICENSE.txt"
+& "$app/InspectPublicForwarding.exe" --verify-public $proxyIp $proxyPort
+if ($LASTEXITCODE) { throw 'Public forwarding verification failed' }
+```
+
+1. 接管前先连接 `1.1.1.1:443`，以 `cloudflare-dns.com` 为服务器名校验证书和 HTTPS 查询结果，确认 `stun.cloudflare.com` 的 A 记录包含测试地址。随后向 `162.159.207.0:3478` 发送两次 STUN Binding 请求，核对响应来源、随机事务 ID 和映射地址属性。普通 UDP 53 查询可能由本地 DNS 代理应答，无法单独证明公网 UDP 可达。
+2. 仅向临时 Wintun 网卡添加这两个目标的 `/32` 路由。白名单启用时走 `DIRECT`，关闭白名单并重载规则后走 SOCKS5。每轮新建 TCP 连接和 UDP 套接字，核对源地址和每种协议的出口增量。两个出口各应建立两条连接，失败数为零。
+3. 停止会话、释放网卡，再次检查原源地址和公网响应。接管前失败时先检查虚拟机网络和目标服务。若上游网络还有 NAT 或其他 TUN，`DIRECT` 表示 TunPilot 直接连接目标，两个出口可能共享公网地址。此项不加入默认测试。
+
 ### 网卡、收发与接管验证说明
 
 [验证程序](examples/InspectWintun.cs) 使用随机网卡名连续验证两轮。每轮检查按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。仅验证生命周期时改用 `--verify`。没有指定有效选项时不会加载驱动。
