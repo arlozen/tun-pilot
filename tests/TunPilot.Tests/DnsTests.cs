@@ -161,6 +161,26 @@ public sealed class DnsTests
         Assert.Equal("new.example", cache.Lookup(Address));
     }
 
+    // Windows 分别保留 TCP 和 UDP 端口。核对解析器仍请求同一目标后，再连接独立的回环监听端。
+    private sealed class DnsLoopback(IPEndPoint server, IPEndPoint tcp) : IOutboundConnector
+    {
+        private readonly OutboundConnector _connector = new();
+
+        public ValueTask<Socket> ConnectTcpAsync(Outbound outbound, IPEndPoint target, CancellationToken token)
+        {
+            Assert.Equal(server, target);
+            Assert.Equal(Outbound.Direct, outbound);
+            return _connector.ConnectTcpAsync(outbound, tcp, token);
+        }
+
+        public ValueTask<IUdpAssociation> OpenUdpAsync(Outbound outbound, IPEndPoint target, CancellationToken token)
+        {
+            Assert.Equal(server, target);
+            Assert.Equal(Outbound.Direct, outbound);
+            return _connector.OpenUdpAsync(outbound, server, token);
+        }
+    }
+
     [Fact]
     public async Task ResolverIgnoresWrongIdAndRetriesTruncatedUdpOverFramedTcp()
     {
@@ -168,10 +188,10 @@ public sealed class DnsTests
         var token = timeout.Token;
         using var tcp = new TcpListener(IPAddress.Loopback, 0);
         tcp.Start();
-        var server = (IPEndPoint)tcp.LocalEndpoint;
-        using var udp = new UdpClient(server);
+        using var udp = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var server = (IPEndPoint)udp.Client.LocalEndPoint!;
         var cache = new DnsAssociationCache();
-        var resolver = new DnsResolver(new OutboundConnector(), cache);
+        var resolver = new DnsResolver(new DnsLoopback(server, (IPEndPoint)tcp.LocalEndpoint), cache);
         var result = resolver.ResolveAsync("API.Example.", AddressFamily.InterNetworkV6, server, Outbound.Direct,
             cancellationToken: token);
         var request = await udp.ReceiveAsync(token);
