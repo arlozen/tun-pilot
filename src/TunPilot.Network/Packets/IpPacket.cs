@@ -42,11 +42,26 @@ public readonly ref struct IpPacket
         TransportHeaderLength = transportHeaderLength;
     }
 
-    /// <summary>按本机出站方向提取五元组。未重组的分片、无端口或端口为零时无可用连接。</summary>
-    public ConnectionKey? GetOutboundConnection(DateTimeOffset observedAt) =>
-        SourcePort is int source && source != 0 && DestinationPort is int destination && destination != 0
-            ? new ConnectionKey(Protocol, SourceAddress, source, DestinationAddress, destination, observedAt)
-            : null;
+    /// <summary>按本机出站方向提取五元组。IPv6 链路本地地址需要调用方提供接口索引。</summary>
+    public ConnectionKey? GetOutboundConnection(DateTimeOffset observedAt, uint ipv6InterfaceIndex = 0)
+    {
+        if (SourcePort is not int source || source == 0 || DestinationPort is not int destination || destination == 0)
+            return null;
+
+        var local = SourceAddress;
+        var remote = DestinationAddress;
+        // IP 包不携带作用域。缺失时不能让带作用域的绑定被排除，进而误选通配 UDP 绑定。
+        if (local.IsIPv6LinkLocal || remote.IsIPv6LinkLocal)
+        {
+            if (ipv6InterfaceIndex == 0)
+                return null;
+            if (local.IsIPv6LinkLocal)
+                local.ScopeId = ipv6InterfaceIndex;
+            if (remote.IsIPv6LinkLocal)
+                remote.ScopeId = ipv6InterfaceIndex;
+        }
+        return new ConnectionKey(Protocol, local, source, remote, destination, observedAt);
+    }
 
     /// <summary>要求恰好一个完整的 IP 包。校验结构和长度，不验证校验和或重组分片。</summary>
     public static bool TryParse(ReadOnlySpan<byte> bytes, out IpPacket packet)

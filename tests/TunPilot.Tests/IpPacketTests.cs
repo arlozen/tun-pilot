@@ -46,6 +46,24 @@ public sealed class IpPacketTests
     }
 
     [Theory]
+    [InlineData("fe80::1", "fe80::2", "fe80::1%3", "fe80::2%3")]
+    [InlineData("fe80::1", "2001:db8::2", "fe80::1%3", "2001:db8::2")]
+    [InlineData("2001:db8::1", "fe80::2", "2001:db8::1", "fe80::2%3")]
+    public void LinkLocalConnectionRequiresTheInterfaceAndScopesOnlyLinkLocalAddresses(
+        string source, string destination, string expectedLocal, string expectedRemote)
+    {
+        byte[] bytes = Ipv6(17, Udp);
+        IPAddress.Parse(source).GetAddressBytes().CopyTo(bytes, 8);
+        IPAddress.Parse(destination).GetAddressBytes().CopyTo(bytes, 24);
+        Assert.True(IpPacket.TryParse(bytes, out var packet));
+        Assert.Null(packet.GetOutboundConnection(DateTimeOffset.UnixEpoch));
+        Assert.Equal(new ConnectionKey(ProtocolType.Udp, IPAddress.Parse(expectedLocal), 65534,
+            IPAddress.Parse(expectedRemote), 53, DateTimeOffset.UnixEpoch),
+            packet.GetOutboundConnection(DateTimeOffset.UnixEpoch, ipv6InterfaceIndex: 3));
+        Assert.Equal(IPAddress.Parse(source), packet.SourceAddress);
+    }
+
+    [Theory]
     [InlineData(4, 1, "0800123400010002FF")]
     [InlineData(6, 58, "8000123400010002FF")]
     public void IcmpHasTypeAndCodeWithoutPorts(int version, byte protocol, string body)
