@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
 
 namespace TunPilot.Network;
 
@@ -11,6 +12,11 @@ internal interface IWintunApi
     nint OpenAdapter(string name);
     ulong GetAdapterLuid(nint adapter);
     nint StartSession(nint adapter, int capacity);
+    WaitHandle GetReadWaitEvent(nint session);
+    nint ReceivePacket(nint session, out uint size);
+    void ReleaseReceivePacket(nint session, nint packet);
+    nint AllocateSendPacket(nint session, int size);
+    void SendPacket(nint session, nint packet);
     void EndSession(nint session);
     void CloseAdapter(nint adapter);
 }
@@ -34,7 +40,12 @@ internal sealed class WintunNative : IWintunApi
     private readonly Create _create;
     private readonly Open _open;
     private readonly GetLuid _getLuid;
-    private readonly Start _start;
+    private readonly Allocate _start;
+    private readonly GetEvent _getReadWaitEvent;
+    private readonly Receive _receive;
+    private readonly CommitPacket _releaseReceive;
+    private readonly Allocate _allocateSend;
+    private readonly CommitPacket _send;
     private readonly Release _end;
     private readonly Release _close;
 
@@ -48,7 +59,12 @@ internal sealed class WintunNative : IWintunApi
             _create = Resolve<Create>("WintunCreateAdapter");
             _open = Resolve<Open>("WintunOpenAdapter");
             _getLuid = Resolve<GetLuid>("WintunGetAdapterLUID");
-            _start = Resolve<Start>("WintunStartSession");
+            _start = Resolve<Allocate>("WintunStartSession");
+            _getReadWaitEvent = Resolve<GetEvent>("WintunGetReadWaitEvent");
+            _receive = Resolve<Receive>("WintunReceivePacket");
+            _releaseReceive = Resolve<CommitPacket>("WintunReleaseReceivePacket");
+            _allocateSend = Resolve<Allocate>("WintunAllocateSendPacket");
+            _send = Resolve<CommitPacket>("WintunSendPacket");
             _end = Resolve<Release>("WintunEndSession");
             _close = Resolve<Release>("WintunCloseAdapter");
         }
@@ -79,6 +95,25 @@ internal sealed class WintunNative : IWintunApi
     public nint StartSession(nint adapter, int capacity) =>
         CheckHandle(_start(adapter, (uint)capacity), "WintunStartSession");
 
+    public WaitHandle GetReadWaitEvent(nint session) =>
+        new BorrowedEvent(CheckHandle(_getReadWaitEvent(session), "WintunGetReadWaitEvent"));
+
+    public nint ReceivePacket(nint session, out uint size)
+    {
+        const int ErrorNoMoreItems = 259;
+        nint packet = _receive(session, out size);
+        if (packet == 0 && Marshal.GetLastPInvokeError() == ErrorNoMoreItems)
+            return 0;
+        return CheckHandle(packet, "WintunReceivePacket");
+    }
+
+    public void ReleaseReceivePacket(nint session, nint packet) => _releaseReceive(session, packet);
+
+    public nint AllocateSendPacket(nint session, int size) =>
+        CheckHandle(_allocateSend(session, (uint)size), "WintunAllocateSendPacket");
+
+    public void SendPacket(nint session, nint packet) => _send(session, packet);
+
     public void EndSession(nint session) => _end(session);
     public void CloseAdapter(nint adapter) => _close(adapter);
 
@@ -100,8 +135,23 @@ internal sealed class WintunNative : IWintunApi
     private delegate void GetLuid(nint adapter, out ulong luid);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
-    private delegate nint Start(nint adapter, uint capacity);
+    private delegate nint Allocate(nint handle, uint size);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
+    private delegate nint GetEvent(nint session);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi, SetLastError = true)]
+    private delegate nint Receive(nint session, out uint size);
+
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void CommitPacket(nint session, nint packet);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void Release(nint handle);
+
+    // 事件由 WintunEndSession 关闭。这里只释放托管包装器。
+    private sealed class BorrowedEvent : WaitHandle
+    {
+        internal BorrowedEvent(nint handle) => SafeWaitHandle = new SafeWaitHandle(handle, ownsHandle: false);
+    }
 }

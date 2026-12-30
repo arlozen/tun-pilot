@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Runtime.InteropServices;
 using TunPilot.Network;
 using Xunit;
 
@@ -137,6 +139,168 @@ public sealed class WintunAdapterTests
         Assert.Equal(["check Test", "create Test", "luid 1", "start 1 4194304", "end 3", "close 1"], api.Calls);
     }
 
+    private static byte[] Datagram() => Convert.FromHexString(
+        "4500001F0000000040110000C0000201CB00710AFFFE0035000B0000010203");
+
+    [Fact]
+    public void PacketOperationsRequireAnActiveSession()
+    {
+        var api = new WintunStub();
+        var adapter = new WintunAdapter("Test", true, api);
+        Assert.Throws<InvalidOperationException>(() => adapter.TryReceivePacket(out _));
+        Assert.Throws<InvalidOperationException>(() => adapter.ReceivePacket());
+        Assert.Throws<InvalidOperationException>(() => adapter.SendPacket(Datagram()));
+        adapter.Dispose();
+        Assert.Throws<ObjectDisposedException>(() => adapter.TryReceivePacket(out _));
+        Assert.Throws<ObjectDisposedException>(() => adapter.ReceivePacket());
+        Assert.Throws<ObjectDisposedException>(() => adapter.SendPacket(Datagram()));
+        Assert.Equal(["check Test", "create Test", "luid 1", "close 1"], api.Calls);
+    }
+
+    [Fact]
+    public void ReceiveCopiesPacketBeforeReleaseAndDoesNotWaitOnAnEmptyQueue()
+    {
+        var api = new WintunStub();
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        Assert.False(adapter.TryReceivePacket(out var empty));
+        Assert.Null(empty);
+        api.Incoming.Enqueue(Datagram());
+        Assert.True(adapter.TryReceivePacket(out var bytes));
+        Assert.Equal(Datagram(), bytes);
+        Assert.True(IpPacket.TryParse(bytes, out var packet));
+        Assert.Equal(53, packet.DestinationPort);
+        Assert.Equal(["receive 3", "receive 3", "release 3"], api.Calls.Skip(4));
+    }
+
+    [Theory]
+    [InlineData(0u)]
+    [InlineData(65536u)]
+    [InlineData(uint.MaxValue)]
+    public void InvalidNativeSizeStillReleasesExactlyOnePacket(uint size)
+    {
+        var api = new WintunStub { ReportedSize = size };
+        api.Incoming.Enqueue(Datagram());
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        Assert.Throws<InvalidDataException>(() => adapter.ReceivePacket());
+        Assert.Equal(["receive 3", "release 3"], api.Calls.Skip(4));
+    }
+
+    [Fact]
+    public void ReceiveAndAllocationFailuresDoNotReleaseOrSubmitInvalidBuffers()
+    {
+        var api = new WintunStub { ReceiveError = new Win32Exception(38), AllocateError = new Win32Exception(111) };
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        Assert.Equal(38, Assert.Throws<Win32Exception>(() => adapter.TryReceivePacket(out _)).NativeErrorCode);
+        Assert.Equal(111, Assert.Throws<Win32Exception>(() => adapter.SendPacket(Datagram())).NativeErrorCode);
+        Assert.Equal(["receive 3", "allocate 3 31"], api.Calls.Skip(4));
+    }
+
+    [Fact]
+    public void SendRejectsInvalidPacketsBeforeAllocatingAndAcceptsTheMaximumSize()
+    {
+        var api = new WintunStub();
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        Assert.Throws<ArgumentNullException>(() => adapter.SendPacket(null!));
+        Assert.Throws<ArgumentOutOfRangeException>(() => adapter.SendPacket([]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => adapter.SendPacket(new byte[65536]));
+        Assert.Throws<ArgumentException>(() => adapter.SendPacket(Datagram()[..^1]));
+        byte[] bytes = new byte[65535];
+        bytes[0] = 0x45;
+        bytes[2] = bytes[3] = 0xff;
+        bytes[9] = 253;
+        bytes[^1] = 1;
+        adapter.SendPacket(bytes);
+        bytes[^1] = 2;
+        Assert.Equal(1, api.Sent![^1]);
+        Assert.Equal(["allocate 3 65535", "send 3"], api.Calls.Skip(4));
+    }
+
+    [Fact]
+    public async Task WaitingReaderAllowsSendingAndResumesWhenDataArrives()
+    {
+        var api = new WintunStub();
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var read = Task.Run(() => adapter.ReceivePacket(timeout.Token));
+        var ready = await api.WaitStarted.Task.WaitAsync(timeout.Token);
+        adapter.SendPacket(Datagram());
+        Assert.Equal(Datagram(), api.Sent);
+        api.Incoming.Enqueue(Datagram());
+        ready.Set();
+        Assert.Equal(Datagram(), await read.WaitAsync(timeout.Token));
+        Assert.Equal(["receive 3", "wait 3", "allocate 3 31", "send 3", "receive 3", "release 3"],
+            api.Calls.Skip(4));
+    }
+
+    [Fact]
+    public async Task OneNotificationCanWakeReadersForAnEntireBatch()
+    {
+        using var empty = new SemaphoreSlim(0);
+        var api = new WintunStub { QueueEmpty = () => empty.Release() };
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var first = Task.Run(() => adapter.ReceivePacket(timeout.Token));
+        var second = Task.Run(() => adapter.ReceivePacket(timeout.Token));
+        await empty.WaitAsync(timeout.Token);
+        await empty.WaitAsync(timeout.Token);
+        var ready = await api.WaitStarted.Task.WaitAsync(timeout.Token);
+        api.Incoming.Enqueue(Datagram());
+        api.Incoming.Enqueue(Datagram());
+        ready.Set();
+        byte[][] packets = await Task.WhenAll(first, second).WaitAsync(timeout.Token);
+        Assert.All(packets, packet => Assert.Equal(Datagram(), packet));
+        Assert.Equal(2, api.Calls.Count(call => call == "release 3"));
+    }
+
+    [Fact]
+    public async Task CancellationLeavesQueuedPacketsAndSessionIntact()
+    {
+        var api = new WintunStub();
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        using var stop = new CancellationTokenSource();
+        var read = Task.Run(() => adapter.ReceivePacket(stop.Token));
+        await api.WaitStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        stop.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => read.WaitAsync(TimeSpan.FromSeconds(5)));
+        api.Incoming.Enqueue(Datagram());
+        Assert.Throws<OperationCanceledException>(() => adapter.ReceivePacket(stop.Token));
+        Assert.Equal(Datagram(), adapter.ReceivePacket());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ClosingSessionWakesReaderAndNeverTransfersItToANewSession(bool dispose)
+    {
+        var api = new WintunStub();
+        using var adapter = new WintunAdapter("Test", true, api);
+        adapter.StartSession();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var read = Task.Run(() => adapter.ReceivePacket(timeout.Token));
+        var ready = await api.WaitStarted.Task.WaitAsync(timeout.Token);
+        if (dispose)
+        {
+            adapter.Dispose();
+            await Assert.ThrowsAsync<ObjectDisposedException>(() => read.WaitAsync(timeout.Token));
+        }
+        else
+        {
+            adapter.StopSession();
+            adapter.StartSession();
+            api.Incoming.Enqueue(Datagram());
+            await Assert.ThrowsAsync<InvalidOperationException>(() => read.WaitAsync(timeout.Token));
+            Assert.Equal(Datagram(), adapter.ReceivePacket(timeout.Token));
+        }
+        Assert.True(ready.SafeWaitHandle.IsClosed);
+    }
+
     private sealed class WintunStub : IWintunApi
     {
         public List<string> Calls { get; } = [];
@@ -144,6 +308,15 @@ public sealed class WintunAdapterTests
         public Exception? AcquireError { get; init; }
         public Exception? LuidError { get; init; }
         public Exception? StartError { get; set; }
+        public Exception? ReceiveError { get; init; }
+        public Exception? AllocateError { get; init; }
+        public Action? QueueEmpty { get; init; }
+        public uint? ReportedSize { get; init; }
+        public ConcurrentQueue<byte[]> Incoming { get; } = new();
+        public TaskCompletionSource<AutoResetEvent> WaitStarted { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public byte[]? Sent { get; private set; }
+        private byte[]? _buffer;
 
         public bool IsNameInUse(string name)
         {
@@ -176,6 +349,56 @@ public sealed class WintunAdapterTests
             if (StartError is not null)
                 throw StartError;
             return 3;
+        }
+
+        public WaitHandle GetReadWaitEvent(nint session)
+        {
+            Calls.Add($"wait {session}");
+            var ready = new AutoResetEvent(false);
+            WaitStarted.SetResult(ready);
+            return ready;
+        }
+
+        public nint ReceivePacket(nint session, out uint size)
+        {
+            Calls.Add($"receive {session}");
+            if (ReceiveError is not null)
+                throw ReceiveError;
+            size = 0;
+            if (!Incoming.TryDequeue(out var bytes))
+            {
+                QueueEmpty?.Invoke();
+                return 0;
+            }
+            size = ReportedSize ?? (uint)bytes.Length;
+            _buffer = GC.AllocateArray<byte>(bytes.Length, pinned: true);
+            bytes.CopyTo(_buffer, 0);
+            return Marshal.UnsafeAddrOfPinnedArrayElement(_buffer, 0);
+        }
+
+        public void ReleaseReceivePacket(nint session, nint packet)
+        {
+            Calls.Add($"release {session}");
+            Assert.Equal(Marshal.UnsafeAddrOfPinnedArrayElement(_buffer!, 0), packet);
+            Array.Clear(_buffer!);
+            _buffer = null;
+        }
+
+        public nint AllocateSendPacket(nint session, int size)
+        {
+            Calls.Add($"allocate {session} {size}");
+            if (AllocateError is not null)
+                throw AllocateError;
+            _buffer = GC.AllocateArray<byte>(size, pinned: true);
+            return Marshal.UnsafeAddrOfPinnedArrayElement(_buffer, 0);
+        }
+
+        public void SendPacket(nint session, nint packet)
+        {
+            Calls.Add($"send {session}");
+            Assert.Equal(Marshal.UnsafeAddrOfPinnedArrayElement(_buffer!, 0), packet);
+            Sent = _buffer;
+            _buffer = null;
         }
 
         public void EndSession(nint session) => Calls.Add($"end {session}");

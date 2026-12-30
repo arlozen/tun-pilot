@@ -1,9 +1,10 @@
+using System.Diagnostics.CodeAnalysis;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
 namespace TunPilot.Network;
 
-/// <summary>管理一个 Wintun 网卡句柄及其会话。不会添加地址、路由或读取流量。</summary>
+/// <summary>管理一个 Wintun 网卡及会话。仅在调用方请求时收发三层包，不配置地址或路由。</summary>
 public sealed class WintunAdapter : IDisposable
 {
     private static readonly Lock Creation = new();
@@ -86,6 +87,64 @@ public sealed class WintunAdapter : IDisposable
             _adapter.StopSession();
     }
 
+    /// <summary>读取 Windows 发往隧道的一个原始 IP 包。队列为空时立即返回 false。</summary>
+    public bool TryReceivePacket([NotNullWhen(true)] out byte[]? packet)
+    {
+        lock (_adapter)
+        {
+            EnsureSession();
+            packet = _adapter.Receive();
+            return packet is not null;
+        }
+    }
+
+    /// <summary>等待并读取一个原始 IP 包。取消、停止或释放都会唤醒等待者。</summary>
+    public byte[] ReceivePacket(CancellationToken cancellationToken = default)
+    {
+        ReadWait? wait = null;
+        bool notified = false;
+        while (true)
+        {
+            lock (_adapter)
+            {
+                if (notified && wait is not null && wait == _adapter.Wait)
+                    wait.WakeOtherReaders();
+                cancellationToken.ThrowIfCancellationRequested();
+                EnsureSession();
+                if (wait is not null && wait != _adapter.Wait)
+                    throw new InvalidOperationException("等待数据包的会话已结束。");
+                if (_adapter.Receive() is { } packet)
+                    return packet;
+                wait = _adapter.BeginWait();
+            }
+            // 不持有网卡锁等待，允许其他线程发包或停止会话。事件唤醒后需重新检查队列。
+            notified = wait.WaitForPacket(cancellationToken);
+        }
+    }
+
+    /// <summary>将一个完整的 IP 包作为入站流量写入 Windows。调用方负责校验和。</summary>
+    public void SendPacket(byte[] packet)
+    {
+        ArgumentNullException.ThrowIfNull(packet);
+        if (packet.Length is 0 or > ushort.MaxValue)
+            throw new ArgumentOutOfRangeException(nameof(packet));
+        if (!IpPacket.TryParse(packet, out _))
+            throw new ArgumentException("需要一个结构完整的 IPv4 或 IPv6 包。", nameof(packet));
+
+        lock (_adapter)
+        {
+            EnsureSession();
+            _adapter.Send(packet);
+        }
+    }
+
+    private void EnsureSession()
+    {
+        ObjectDisposedException.ThrowIf(_adapter.IsClosed, this);
+        if (_adapter.Session == 0)
+            throw new InvalidOperationException("该网卡句柄没有活动会话。");
+    }
+
     public void Dispose()
     {
         lock (_adapter)
@@ -97,16 +156,52 @@ public sealed class WintunAdapter : IDisposable
     {
         public override bool IsInvalid => handle == 0;
         internal nint Session { get; private set; }
+        internal ReadWait? Wait { get; private set; }
 
         internal void Create(string name) => SetHandle(api.CreateAdapter(name));
         internal void Open(string name) => SetHandle(api.OpenAdapter(name));
         internal ulong GetLuid() => api.GetAdapterLuid(handle);
         internal void StartSession(int capacity) => Session = api.StartSession(handle, capacity);
 
+        internal byte[]? Receive()
+        {
+            nint buffer = api.ReceivePacket(Session, out uint size);
+            if (buffer == 0)
+                return null;
+            try
+            {
+                if (size is 0 or > ushort.MaxValue)
+                    throw new InvalidDataException($"Wintun 返回了无效的包长度 {size}。");
+                byte[] packet = GC.AllocateUninitializedArray<byte>((int)size);
+                Marshal.Copy(buffer, packet, 0, packet.Length);
+                return packet;
+            }
+            finally
+            {
+                api.ReleaseReceivePacket(Session, buffer);
+            }
+        }
+
+        internal ReadWait BeginWait()
+        {
+            Wait ??= new ReadWait(api.GetReadWaitEvent(Session));
+            Wait.Register();
+            return Wait;
+        }
+
+        internal void Send(byte[] packet)
+        {
+            nint buffer = api.AllocateSendPacket(Session, packet.Length);
+            Marshal.Copy(packet, 0, buffer, packet.Length);
+            api.SendPacket(Session, buffer);
+        }
+
         internal void StopSession()
         {
             if (Session == 0)
                 return;
+            Wait?.Dispose();
+            Wait = null;
             api.EndSession(Session);
             Session = 0;
         }
@@ -116,6 +211,50 @@ public sealed class WintunAdapter : IDisposable
             StopSession();
             api.CloseAdapter(handle);
             return true;
+        }
+    }
+
+    // 先让所有 WaitAny 退出，再允许 Wintun 销毁所借用的事件。每次重启使用新的等待对象，
+    // 即使原生会话句柄被复用，旧等待者也无法从新会话取包。
+    private sealed class ReadWait(WaitHandle ready) : IDisposable
+    {
+        private readonly ManualResetEvent _retry = new(false);
+        private readonly CountdownEvent _pending = new(1);
+
+        internal void Register()
+        {
+            // 持有网卡锁且刚确认队列为空。
+            _retry.Reset();
+            _pending.AddCount();
+        }
+
+        internal void WakeOtherReaders()
+        {
+            // 多个包可能共用一次驱动通知。与 Register 在同一把锁下检查等待者，避免丢失唤醒。
+            if (_pending.CurrentCount > 1)
+                _retry.Set();
+        }
+
+        internal bool WaitForPacket(CancellationToken cancellationToken)
+        {
+            try
+            {
+                return WaitHandle.WaitAny([_retry, cancellationToken.WaitHandle, ready]) == 2;
+            }
+            finally
+            {
+                _pending.Signal();
+            }
+        }
+
+        public void Dispose()
+        {
+            _retry.Set();
+            _pending.Signal();
+            _pending.Wait();
+            ready.Dispose();
+            _retry.Dispose();
+            _pending.Dispose();
         }
     }
 }
