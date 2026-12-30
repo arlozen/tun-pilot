@@ -1,6 +1,6 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <TargetFramework>net10.0</TargetFramework>
+    <TargetFramework>net10.0-windows</TargetFramework>
     <IsTestProject>true</IsTestProject>
   </PropertyGroup>
 
@@ -17,9 +17,11 @@
     <ProjectReference Include="../../src/TunPilot.Dns/TunPilot.Dns.csproj" />
     <ProjectReference Include="../../src/TunPilot.Proxy/TunPilot.Proxy.csproj" />
     <ProjectReference Include="../../src/TunPilot.IPC/TunPilot.IPC.csproj" />
+    <ProjectReference Include="../../src/TunPilot.Service/TunPilot.Service.csproj" />
   </ItemGroup>
 
   <ItemGroup>
     <None Include="../../examples/routing.json" Link="examples/routing.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../examples/config.json" Link="examples/config.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

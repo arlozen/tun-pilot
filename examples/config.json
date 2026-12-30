@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "autoStart": false,
+  "tun": {
+    "name": "TunPilot-Lab",
+    "addresses": ["192.0.2.1/30", "2001:db8:5::1/126"],
+    "routes": ["198.51.100.0/24", "2001:db8:7::/120"],
+    "excludedRoutes": [],
+    "routeMetric": 1
+  },
+  "forwarding": {
+    "maxConnections": 1024,
+    "connectTimeout": "00:00:10",
+    "tcpIdleTimeout": "00:10:00",
+    "udpIdleTimeout": "00:01:00",
+    "enableDomainSniffing": true,
+    "sniffTimeout": "00:00:01",
+    "maxSniffBytes": 16384
+  },
+  "trustedDnsServers": ["198.51.100.53"],
+  "logging": { "statusIntervalSeconds": 5, "maxBytes": 1048576 },
+  "routing": {
+    "outbounds": [{ "name": "DEFAULT", "type": "socks5", "host": "192.0.2.20", "port": 1080 }],
+    "directApps": [],
+    "rules": [
+      { "type": "DOMAIN", "value": "blocked.example.com", "outbound": "REJECT" },
+      { "type": "MATCH", "outbound": "DEFAULT" }
+    ]
+  }
+}

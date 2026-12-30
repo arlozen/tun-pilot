@@ -18,6 +18,14 @@ dotnet test TunPilot.sln --no-build
 
 可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，以及临时回环 TCP、UDP、DNS 和 SOCKS5 测试端点。默认测试不读取系统连接表、不启用 ETW，不需要公网、管理员权限、虚拟网卡、VPN 账号或外部代理。
 
+## 运行配置
+
+[完整配置示例](examples/config.json) 使用 `version: 1`。把原有 [routing.json](examples/routing.json) 的整个对象放入 `routing` 即可沿用规则。测试项目以 `net10.0-windows` 引用服务端，配置测试不加载驱动。
+
+- `autoStart` 默认关闭。示例的 `tun` 指定自有网卡名称、双栈本地地址和测试路由。`addresses` 使用主机地址和前缀长度，`routes` 与可选的 `excludedRoutes` 使用网络地址和前缀长度。默认接管需要显式配置。配置校验不检查当前系统路由、权限和实际连通性。
+- 可选的 `forwarding` 使用下文的转发及嗅探参数，字段名为小驼峰，时间按 `hh:mm:ss` 填写，可带小数秒。`trustedDnsServers` 省略或为 `null` 时观察全部，空数组关闭关联。
+- `logging.statusIntervalSeconds` 默认 5，范围 1 到 3600。`logging.maxBytes` 默认 1048576，范围 4096 到 104857600。重复和未知字段均拒绝。
+
 ## 启动 TCP 和 UDP 转发
 
 在 Windows 测试虚拟机中准备好下文的 Wintun DLL，以管理员权限运行。以下服务端方法只接管两个文档示例网段。传入本地的有效配置文件路径，取消 `stop` 后等待方法返回。[示例配置](examples/routing.json) 中的地址仅用于演示，实际使用时需换成可达的 SOCKS5 上游。

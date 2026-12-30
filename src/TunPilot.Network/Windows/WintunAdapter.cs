@@ -47,13 +47,17 @@ public sealed class WintunAdapter : IDisposable
     [SupportedOSPlatform("windows")]
     public static WintunAdapter Open(string name) => new(name, create: false);
 
-    internal WintunAdapter(string name, bool create, IWintunApi? api = null)
+    public static void ValidateName(string name)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(name);
         // IPExport.h 的 MAX_ADAPTER_NAME 包括末尾的 NUL。
         if (name.Length >= 128 || name != name.Trim() || name.Any(char.IsControl))
             throw new ArgumentException("网卡名最多 127 个字符，不能含控制字符或首尾空格。", nameof(name));
+    }
 
+    internal WintunAdapter(string name, bool create, IWintunApi? api = null)
+    {
+        ValidateName(name);
         Name = name;
         IsOwner = create;
         api ??= WintunNative.Instance;

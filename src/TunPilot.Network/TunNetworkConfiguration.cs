@@ -49,6 +49,9 @@ public sealed class TunNetworkConfiguration
     /// <summary>新增路由的跃点数，不包含接口跃点数。</summary>
     public ushort RouteMetric { get; init; } = 1;
 
+    /// <summary>只校验地址与路由之间的关系。应用时另行检查当前系统路由。</summary>
+    public void Validate() => TunRoutePlan.Build(Snapshot(), new HashSet<IPNetwork>());
+
     internal TunNetworkConfiguration Snapshot()
     {
         ArgumentNullException.ThrowIfNull(Addresses);

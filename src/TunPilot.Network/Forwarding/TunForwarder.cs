@@ -16,7 +16,7 @@ public sealed record ForwardingOptions
     public TimeSpan SniffTimeout { get; init; } = TimeSpan.FromSeconds(1);
     public int MaxSniffBytes { get; init; } = 16 * 1024;
 
-    internal void Validate()
+    public void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConnections);
         if (MaxSniffBytes is < 1 or > 65536)
