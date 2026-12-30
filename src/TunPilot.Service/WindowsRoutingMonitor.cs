@@ -3,7 +3,7 @@ using TunPilot.Routing;
 
 namespace TunPilot.Service;
 
-/// <summary>仅查询指定连接并模拟分流。调用方负责提供已观测的端点，并在结束时释放监视器。</summary>
+/// <summary>查询指定连接的归属和分流决策。调用方负责提供已观测的端点，并在结束时释放监视器。</summary>
 public sealed class WindowsRoutingMonitor : IAsyncDisposable
 {
     private readonly RoutingEngine _engine;

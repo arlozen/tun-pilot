@@ -12,20 +12,18 @@ internal sealed class WindowsTunNetwork : ITunNetwork
     private const int ErrorNotFound = 1168;
     private const int RouteProtocolNetMgmt = 3;
 
-    public IReadOnlySet<IPNetwork> ReadRoutes()
+    public IReadOnlySet<IPNetwork> ReadRoutes() => ReadRows(AddressFamily.Unspecified)
+        .Select(row => new IPNetwork(row.Destination.ToAddress(), row.PrefixLength)).ToHashSet();
+
+    internal static IEnumerable<RouteRow> ReadRows(AddressFamily family)
     {
-        Check(GetIpForwardTable2(0, out var table), nameof(GetIpForwardTable2));
+        Check(GetIpForwardTable2((ushort)family, out var table), nameof(GetIpForwardTable2));
         try
         {
             // MIB_IPFORWARD_TABLE2 在 NumEntries 后填充到首行的 8 字节边界。
             int count = Marshal.ReadInt32(table);
-            var routes = new HashSet<IPNetwork>();
             for (int i = 0; i < count; i++)
-            {
-                var row = Marshal.PtrToStructure<RouteRow>(table + 8 + checked(i * Marshal.SizeOf<RouteRow>()));
-                routes.Add(new IPNetwork(row.Destination.ToAddress(), row.PrefixLength));
-            }
-            return routes;
+                yield return Marshal.PtrToStructure<RouteRow>(table + 8 + checked(i * Marshal.SizeOf<RouteRow>()));
         }
         finally
         {
@@ -155,6 +153,7 @@ internal sealed class WindowsTunNetwork : ITunNetwork
     internal struct RouteRow
     {
         [FieldOffset(0)] internal ulong InterfaceLuid;
+        [FieldOffset(8)] internal uint InterfaceIndex;
         [FieldOffset(12)] internal SockaddrInet Destination;
         [FieldOffset(40)] internal byte PrefixLength;
         [FieldOffset(44)] internal SockaddrInet NextHop;

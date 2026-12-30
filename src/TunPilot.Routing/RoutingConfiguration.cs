@@ -7,7 +7,8 @@ using TunPilot.Core;
 
 namespace TunPilot.Routing;
 
-internal sealed record RoutingSnapshot(DirectAppMatcher DirectApps, CompiledRule[] Rules);
+internal sealed record RoutingSnapshot(DirectAppMatcher DirectApps, CompiledRule[] Rules,
+    IReadOnlyList<Outbound.Socks5> Proxies);
 
 internal static class RoutingConfiguration
 {
@@ -60,7 +61,7 @@ internal static class RoutingConfiguration
             rules[i] = CompiledRule.Create(i, type, rule.Value, outbound);
         }
 
-        return new RoutingSnapshot(directApps, rules);
+        return new RoutingSnapshot(directApps, rules, Array.AsReadOnly(outbounds.Values.OfType<Outbound.Socks5>().ToArray()));
     }
 
     private static Dictionary<string, Outbound> LoadOutbounds(Proxy?[] proxies)
