@@ -2,9 +2,9 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.3 支持在 Windows 用户态查询连接归属并模拟分流。** 默认参与分流，仅白名单软件及允许跟随的子孙进程直连。无法确认归属时，域名、IP、端口、协议和兜底规则仍然生效。
+**v0.4 支持在 Windows 上创建、打开和释放 Wintun 虚拟网卡，启动和停止会话。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
 
-桌面端与服务端仍为类库。只有显式创建监视器才会监视系统进程，调用方提供连接端点后才能查询归属。当前版本不安装驱动、不接管 TUN、不执行 DNS 查询或出口转发。`DIRECT` 和代理出口仅表示决策结果。
+桌面端和服务端仍为类库。当前版本不配置网卡地址、路由或 DNS，不读取或转发数据包。进程监视和模拟分流仍由调用方显式启动并提供连接端点。`DIRECT` 和代理出口仅表示决策结果。
 
 ## 构建与测试
 
@@ -16,9 +16,43 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件和构造的连接表，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 Wintun 替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+
+## Wintun 网卡与会话
+
+[WintunAdapter](src/TunPilot.Network/Windows/WintunAdapter.cs) 由 `TunPilot.Network` 提供。仅在 Windows 上使用，调用方用 `using` 管理句柄。
+
+- `Create(name)` 创建临时网卡，`IsOwner` 为 `true`。创建前若发现同名网络接口会拒绝创建。请使用独立名称，避免多个进程同时创建同名网卡。
+- `Open(name)` 只打开已有 Wintun 网卡。可以用 `Luid` 核对接口身份。释放打开句柄不移除网卡，创建句柄应存活到所有使用者退出。
+- `StartSession()` 默认环形缓冲区容量为 4 MiB，可指定 128 KiB 到 64 MiB 之间的 2 的幂字节数。同一句柄已有活动会话时重复启动会抛出异常。`StopSession()` 可重复调用，停止后可再次启动。
+- `Dispose()` 先结束会话，再关闭句柄。关闭创建句柄会移除网卡，保留驱动包。原生调用失败可通过 `Win32Exception.NativeErrorCode` 诊断。
+
+### 在 Windows 11 x64 测试虚拟机中验证
+
+**仅在测试虚拟机内运行以下步骤。** 先建立检查点，从 [Wintun 官网](https://www.wintun.net/) 获取 0.14.1 压缩包，放到仓库根目录的 `artifacts/wintun-0.14.1.zip`。在虚拟机的管理员 PowerShell 中从仓库根目录执行。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$zip = 'artifacts/wintun-0.14.1.zip'
+$sha256 = '07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51'
+if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $sha256) { throw 'Wintun SHA-256 mismatch' }
+Expand-Archive -LiteralPath $zip -DestinationPath artifacts/wintun-sdk -Force
+$app = 'artifacts/InspectWintun'
+dotnet publish examples/InspectWintun.cs -c Release --self-contained false -o $app
+if ($LASTEXITCODE) { throw 'Publish failed' }
+Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
+Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app/Wintun-LICENSE.txt"
+& "$app/InspectWintun.exe" --verify
+if ($LASTEXITCODE) { throw 'Wintun verification failed' }
+```
+
+[验证程序](examples/InspectWintun.cs) 使用随机名称连续验证两轮。每轮应看到按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。未指定 `--verify` 时不会加载驱动。
+
+[原生接口](src/TunPilot.Network/Windows/WintunNative.cs) 只从程序目录加载与进程架构匹配的 `wintun.dll`。其他架构请使用压缩包内对应的 DLL。验证程序不修改默认路由、系统代理、DNS 或防火墙。若需移除首次安装的驱动包或异常退出后有设备残留，可恢复测试前的虚拟机检查点。
 
 ## Windows 连接归属与模拟分流
+
+应用默认参与分流，仅白名单软件及允许跟随的子孙进程直连。无法确认归属时，域名、IP、端口、协议和兜底规则仍然生效。
 
 [WindowsRoutingMonitor](src/TunPilot.Service/WindowsRoutingMonitor.cs) 组装进程监视器、连接归属解析器和现有分流引擎。在 Windows 服务端代码中，可对已经观测到的一条本机出站连接做如下查询。`local` 和 `remote` 均为 `IPEndPoint`，`observedAt` 为首次观测时的 `DateTimeOffset`。监视器适合复用，结束时通过 `await using` 释放。
 
@@ -143,7 +177,7 @@ foreach (var id in new[] { child, standalone })
 | [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属查询与分流决策，管理监视器生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | 进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存，后续负责 TUN 流量处理 |
+| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | DNS 解析、缓存和域名关联 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | 代理上游连接和出站转发 |
