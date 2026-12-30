@@ -16,6 +16,8 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     private readonly PeriodicTimer _timer;
     private readonly Lock _output = new();
     private readonly SemaphoreSlim _commands = new(1);
+    private readonly RecentHistory<RuntimeEvent> _events = new();
+    private string? _publishError;
     private ControlServer? _server;
     private readonly DateTimeOffset _created = DateTimeOffset.UtcNow;
     private readonly Task _reporting;
@@ -66,17 +68,22 @@ internal sealed class ServiceRuntime : IAsyncDisposable
 
     internal async Task<ControlResponse> HandleAsync(ControlRequest request, CancellationToken stop)
     {
-        if (request.Command == nameof(ControlCommand.Status))
-            return new(ControlProtocol.Version, request.RequestId, null, Snapshot());
         try
         {
+            if (request.Command is nameof(ControlCommand.Status) or nameof(ControlCommand.Logs)
+                or nameof(ControlCommand.Routes) or nameof(ControlCommand.Diagnostics) or nameof(ControlCommand.Validate))
+                return Inspect(request);
             var command = Enum.Parse<RuntimeCommand>(request.Command);
             var (status, failure) = await RunAsync(command, stop).ConfigureAwait(false);
             return new(ControlProtocol.Version, request.RequestId, ErrorCode(failure), status);
         }
         catch (Exception error)
         {
-            return new(ControlProtocol.Version, request.RequestId, ErrorCode(error), Snapshot());
+            lock (_output)
+                return new(ControlProtocol.Version, request.RequestId, ErrorCode(error), Snapshot(_controller.Status, !_closed))
+                {
+                    PublishError = _publishError
+                };
         }
     }
 
@@ -138,14 +145,57 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     {
         null => null,
         Win32Exception native => $"{native.GetType().Name}({native.NativeErrorCode})",
-        JsonException => "JsonException",
         _ => error.GetType().Name
     };
 
-    private RuntimeStatus Snapshot()
+    private ControlResponse Inspect(ControlRequest request)
     {
+        bool diagnostics = request.Command == nameof(ControlCommand.Diagnostics);
+        bool validate = request.Command == nameof(ControlCommand.Validate);
+        // 文件读取不阻塞其他客户端获取状态。
+        RuntimeConfiguration? next = null;
+        ConfigurationCheck? check = null;
+        if (diagnostics || validate)
+        {
+            try { next = RuntimeConfiguration.Load(_path); }
+            catch (Exception error)
+            {
+                // 只报告已知配置节，避免带出未知字段名、文件路径或配置值。
+                var field = (error as JsonException)?.Path?.Split('.', '[').ElementAtOrDefault(1);
+                if (field is not ("version" or "autoStart" or "tun" or "forwarding" or "trustedDnsServers" or "logging" or "routing"))
+                    field = null;
+                check = new(false, ErrorCode(error), field, null, 0, 0, 0, 0, false, null);
+            }
+        }
         lock (_output)
-            return Snapshot(_controller.Status, !_closed);
+        {
+            var status = _controller.Status;
+            var monitor = status.Monitor;
+            if (next is not null)
+                check = CheckConfiguration(next, status);
+            return new(ControlProtocol.Version, request.RequestId, validate ? check?.Error : null, Snapshot(status, !_closed))
+            {
+                Configuration = check,
+                Monitor = diagnostics && monitor is not null ?
+                    new(monitor.Mode.ToString(), ErrorCode(monitor.EventError), ErrorCode(monitor.SnapshotError)) : null,
+                Events = diagnostics || request.Command == nameof(ControlCommand.Logs) ? _events.Read() : null,
+                Routes = diagnostics || request.Command == nameof(ControlCommand.Routes) ? monitor?.Routes.Read() ?? [] : null,
+                PublishError = _publishError
+            };
+        }
+    }
+
+    private ConfigurationCheck CheckConfiguration(RuntimeConfiguration next, ForwardingStatus status)
+    {
+        string action = next.Logging != _logging ? "RestartHost" : status.State switch
+        {
+            ForwardingState.Starting or ForwardingState.Stopping => "Wait",
+            ForwardingState.Running => status.Configuration!.CanReload(next) ? "Reload" : "Restart",
+            _ => "Start"
+        };
+        string dns = next.TrustedDnsServers switch { null => "All", [] => "Disabled", _ => "Trusted" };
+        return new(true, null, null, action, next.Network.Addresses.Count, next.Network.Routes.Count,
+            next.Network.ExcludedRoutes.Count, next.Engine.Proxies.Count, next.Forwarding.EnableDomainSniffing, dns);
     }
 
     private RuntimeStatus Snapshot(ForwardingStatus status, bool running)
@@ -178,20 +228,30 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 _commandError = ErrorCode(error);
             }
             var snapshot = Snapshot(status, action != "Close");
-            var file = _path + ".status.json";
-            ReplaceStatus(file, JsonSerializer.Serialize(snapshot));
+            RuntimeEvent? entry = null;
             if (action is not null)
             {
-                string log = _path + ".log";
-                var line = JsonSerializer.Serialize(new
-                {
-                    snapshot.Timestamp, Action = action, State = status.State.ToString(),
-                    status.Revision, Error = ErrorCode(error ?? status.Error)
-                }) + Environment.NewLine;
-                if (File.Exists(log) && new FileInfo(log).Length + System.Text.Encoding.UTF8.GetByteCount(line) > _logging.MaxBytes)
-                    File.Move(log, log + ".1", overwrite: true);
-                File.AppendAllText(log, line);
+                entry = new(snapshot.Timestamp, action, snapshot.State, snapshot.Revision, ErrorCode(error ?? status.Error));
+                _events.Add(entry);
                 _lastFault = status.Error;
+            }
+            try
+            {
+                ReplaceStatus(_path + ".status.json", JsonSerializer.Serialize(snapshot));
+                if (entry is not null)
+                {
+                    string log = _path + ".log";
+                    var line = JsonSerializer.Serialize(entry) + Environment.NewLine;
+                    if (File.Exists(log) && new FileInfo(log).Length + System.Text.Encoding.UTF8.GetByteCount(line) > _logging.MaxBytes)
+                        File.Move(log, log + ".1", overwrite: true);
+                    File.AppendAllText(log, line);
+                }
+                _publishError = null;
+            }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+            {
+                _publishError = ErrorCode(failure);
+                throw;
             }
             return snapshot;
         }

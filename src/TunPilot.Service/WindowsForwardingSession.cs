@@ -13,6 +13,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
     public TunForwarder Forwarder { get; }
     public DnsAssociationCache Dns { get; }
     public Task Completion { get; }
+    internal WindowsRoutingMonitor Monitor { get; }
 
     public static async Task<WindowsForwardingSession> StartAsync(WintunAdapter adapter,
         TunNetworkConfiguration configuration, RoutingEngine engine, ForwardingOptions? options = null,
@@ -48,6 +49,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
         DnsAssociationCache dns, CancellationToken cancellationToken)
     {
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        Monitor = monitor;
         Forwarder = forwarder;
         Dns = dns;
         Completion = RunAsync(adapter, monitor, _stop.Token);

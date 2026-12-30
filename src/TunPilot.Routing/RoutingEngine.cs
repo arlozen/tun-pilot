@@ -25,21 +25,29 @@ public sealed class RoutingEngine
     public RoutingDecision Route(ConnectionMetadata connection) => Route(_snapshot, connection, out _);
 
     /// <summary>保留首次观测的规则和进程快照。只有域名规则可能参与匹配时才等待 TCP 首包。</summary>
-    public OutboundPlan Plan(ConnectionMetadata connection)
+    public OutboundPlan Plan(ConnectionMetadata connection) => Plan(connection, null);
+
+    /// <summary>回调仅报告最终选中的规则，第二个参数表示是否采用了嗅探名称。</summary>
+    public OutboundPlan Plan(ConnectionMetadata connection, Action<RoutingDecision, bool>? selected)
     {
         var snapshot = _snapshot;
         var fallback = Route(snapshot, connection, out bool domainRule);
-        if (!domainRule || connection.Protocol != ProtocolType.Tcp || connection.DestinationPort == 53)
-            return new(fallback.Outbound);
+        bool sniff = domainRule && connection.Protocol == ProtocolType.Tcp && connection.DestinationPort != 53;
+        return new(fallback.Outbound, sniff ? ByDomain : null)
+        {
+            OnFallback = selected is null ? null : () => selected(fallback, false)
+        };
 
-        return new(fallback.Outbound, domain =>
+        Outbound ByDomain(string domain)
         {
             var actual = new ConnectionMetadata(connection.Protocol, connection.DestinationPort,
                 connection.DestinationAddress, domain,
                 connection.Process is null ? connection.ProcessName : null,
                 connection.Process is null ? connection.ProcessPath : null, connection.Process);
-            return Route(snapshot, actual, out _).Outbound;
-        });
+            var decision = Route(snapshot, actual, out _);
+            selected?.Invoke(decision, true);
+            return decision.Outbound;
+        }
     }
 
     private static RoutingDecision Route(RoutingSnapshot snapshot, ConnectionMetadata connection, out bool domainRule)

@@ -200,21 +200,20 @@ public sealed class TunForwarder
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 lifetime.CancelAfter(_options.ConnectTimeout);
                 var plan = await _route(key, lifetime.Token);
-                var outbound = plan.Fallback;
+                string? domain = null;
                 var observer = new TrafficObserver(this, _observe?.Invoke(key));
                 if (key.Protocol == ProtocolType.Tcp && key.RemotePort != 53 &&
-                    _options.EnableDomainSniffing && plan.ByDomain is { } byDomain)
+                    _options.EnableDomainSniffing && plan.ByDomain is not null)
                 {
                     tcp = new TcpFlow(key, first, send, observer);
                     var sniffed = await tcp.SniffAsync(input, lifetime, _options);
                     if (sniffed is null) // 本机已复位连接。
                         return;
                     lifetime.Token.ThrowIfCancellationRequested();
-                    var (source, domain) = sniffed.Value;
+                    domain = sniffed.Value.Domain;
                     if (domain is not null)
                     {
-                        outbound = byDomain(domain);
-                        if (source == SniffResult.TlsSni)
+                        if (sniffed.Value.Source == SniffResult.TlsSni)
                             Interlocked.Increment(ref _tlsSni);
                         else
                             Interlocked.Increment(ref _httpHost);
@@ -223,6 +222,7 @@ public sealed class TunForwarder
                         Interlocked.Increment(ref _sniffFallbacks);
                     lifetime.CancelAfter(_options.ConnectTimeout);
                 }
+                var outbound = plan.Select(domain);
                 if (outbound == Outbound.Reject)
                 {
                     Interlocked.Increment(ref _rejected);

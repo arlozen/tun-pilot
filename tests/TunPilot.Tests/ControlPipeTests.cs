@@ -1,7 +1,11 @@
 using System.Buffers.Binary;
 using System.IO.Pipes;
+using System.Net.Sockets;
 using System.Text;
+using System.Text.Json;
+using TunPilot.Core;
 using TunPilot.IPC;
+using TunPilot.Network;
 using TunPilot.Service;
 using Xunit;
 
@@ -18,6 +22,85 @@ public sealed class ControlPipeTests : IDisposable
     {
         File.WriteAllText(Config, RuntimeConfigurationTests.Example);
         return ServiceRuntime.OpenAsync(Config, _name);
+    }
+
+    [Fact]
+    public async Task DiagnosticsAreBoundedAndDoNotChangeStateOrExposeConfiguration()
+    {
+        await using var runtime = await OpenAsync();
+        for (int i = 0; i < 35; i++)
+            await runtime.ExecuteAsync(RuntimeCommand.Stop);
+        var valid = await Client.SendAsync(ControlCommand.Validate);
+        Assert.Null(valid.Error);
+        Assert.Equal("Start", valid.Configuration!.ApplyWith);
+        Assert.Equal("Trusted", valid.Configuration.DnsMode);
+        Assert.Equal(2, valid.Configuration.Routes);
+        File.WriteAllText(Config, RuntimeConfigurationTests.Example.Replace("1080", "0"));
+        var invalid = await Client.SendAsync(ControlCommand.Validate);
+        Assert.Equal("JsonException", invalid.Error);
+        Assert.Equal("routing", invalid.Configuration!.Field);
+        var report = await Client.SendAsync(ControlCommand.Diagnostics);
+        Assert.Null(report.Error);
+        Assert.Equal(invalid.Configuration, report.Configuration);
+        Assert.Equal(36, report.Status!.CommandNumber);
+        Assert.Null(report.Monitor);
+        Assert.Empty(report.Routes!);
+        Assert.Equal(32, report.Events!.Length);
+        Assert.Equal(report.Events, (await Client.SendAsync(ControlCommand.Logs)).Events);
+        Assert.Null((await Client.SendAsync(ControlCommand.Routes)).Events);
+        string json = JsonSerializer.Serialize(report);
+        Assert.DoesNotContain("192.0.2.20", json);
+        Assert.DoesNotContain("blocked.example.com", json);
+        Assert.DoesNotContain(_directory.Name, json);
+        File.Delete(Config);
+        Assert.Equal("FileNotFoundException", (await Client.SendAsync(ControlCommand.Validate)).Error);
+    }
+
+    [Fact]
+    public async Task DiagnosticsStillWorkWhenStatusCannotBeWritten()
+    {
+        await using var runtime = await OpenAsync();
+        using (File.OpenRead(Config + ".status.json"))
+        {
+            var result = await Client.SendAsync(ControlCommand.Stop);
+            Assert.NotNull(result.Error);
+            var diagnostics = await Client.SendAsync(ControlCommand.Diagnostics);
+            Assert.Equal(result.Error, diagnostics.PublishError);
+            Assert.Equal("Stop", diagnostics.Events![^1].Action);
+            Assert.Equal(2, diagnostics.Status!.CommandNumber);
+        }
+        Assert.Null((await Client.SendAsync(ControlCommand.Stop)).Error);
+        Assert.Null((await Client.SendAsync(ControlCommand.Status)).PublishError);
+    }
+
+    [Fact]
+    public void RouteHistoryReportsOnlyTheFinalDecisionFromTheOriginalSnapshot()
+    {
+        var history = new RouteHistory();
+        var config = RuntimeConfiguration.Parse(RuntimeConfigurationTests.Example);
+        var metadata = new ConnectionMetadata(ProtocolType.Tcp, 443, domain: "private.example", processPath: @"C:\Secret\App.exe");
+        var plan = history.Plan(config.Engine, metadata, ConnectionOwnerStatus.Resolved);
+        Assert.Empty(history.Read());
+        config.Engine.ReloadJson(config.RoutingJson.Replace("blocked.example.com", "another.example"));
+        Assert.Equal(Outbound.Reject, plan.Select("blocked.example.com"));
+        var hit = Assert.Single(history.Read());
+        Assert.Equal("Sniffed", hit.DomainSource);
+        Assert.Equal("DOMAIN", hit.RuleType);
+        Assert.Equal("REJECT", hit.Outbound);
+        Assert.Equal(0, hit.RuleIndex);
+        for (int i = 0; i < 32; i++)
+            history.Plan(config.Engine, metadata, ConnectionOwnerStatus.Resolved).Select(null);
+        var routes = history.Read();
+        Assert.Equal(32, routes.Length);
+        Assert.All(routes, route =>
+        {
+            Assert.Equal("Dns", route.DomainSource);
+            Assert.Equal("SOCKS5", route.Outbound);
+            Assert.Equal(1, route.RuleIndex);
+        });
+        string json = JsonSerializer.Serialize(routes);
+        foreach (string sensitive in new[] { "Secret", "App.exe", "example", "DEFAULT", "192.0.2.20" })
+            Assert.DoesNotContain(sensitive, json);
     }
 
     [Fact]

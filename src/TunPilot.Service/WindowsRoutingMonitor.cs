@@ -16,6 +16,7 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
     public ProcessMonitorMode Mode => _processes.Mode;
     public Exception? EventError => _processes.EventError;
     public Exception? SnapshotError => _processes.SnapshotError;
+    internal RouteHistory Routes { get; } = new();
 
     public WindowsRoutingMonitor(RoutingEngine engine, DnsAssociationCache? dns = null)
     {
@@ -34,8 +35,8 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
 
     internal async ValueTask<OutboundPlan> PlanAsync(ConnectionKey connection, CancellationToken cancellationToken)
     {
-        var (_, metadata) = await ResolveAsync(connection, null, cancellationToken).ConfigureAwait(false);
-        return _engine.Plan(metadata);
+        var (owner, metadata) = await ResolveAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        return Routes.Plan(_engine, metadata, owner.Status);
     }
 
     private async ValueTask<(ConnectionOwnerResult Owner, ConnectionMetadata Metadata)> ResolveAsync(

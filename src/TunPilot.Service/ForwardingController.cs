@@ -11,6 +11,7 @@ internal interface IForwardingSession : IAsyncDisposable
     string AdapterName { get; }
     TunForwarder Forwarder { get; }
     DnsAssociationCache Dns { get; }
+    WindowsRoutingMonitor? Monitor => null;
 }
 
 /// <summary>自有网卡在转发器停止、网络恢复和监视器释放之后关闭。</summary>
@@ -20,6 +21,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
     public string AdapterName => adapter.Name;
     public TunForwarder Forwarder => session.Forwarder;
     public DnsAssociationCache Dns => session.Dns;
+    public WindowsRoutingMonitor Monitor => session.Monitor;
 
     public static async Task<IForwardingSession> StartAsync(RuntimeConfiguration config, CancellationToken token)
     {
@@ -48,7 +50,8 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
 
 internal sealed record ForwardingStatus(ForwardingState State, long Revision = 0,
     DateTimeOffset? StartedAt = null, string? Adapter = null, TunForwarder? Forwarder = null,
-    DnsAssociationCache? Dns = null, Exception? Error = null);
+    DnsAssociationCache? Dns = null, Exception? Error = null,
+    WindowsRoutingMonitor? Monitor = null, RuntimeConfiguration? Configuration = null);
 
 /// <summary>命令按序执行。停止可以打断正在进行的启动，旧会话的完成通知不能停止新会话。</summary>
 internal sealed class ForwardingController(
@@ -58,7 +61,6 @@ internal sealed class ForwardingController(
     private readonly Lock _sync = new();
     private CancellationTokenSource? _starting;
     private IForwardingSession? _session;
-    private RuntimeConfiguration? _config;
     private bool _disposed;
     private volatile ForwardingStatus _status = new(ForwardingState.Stopped);
 
@@ -82,7 +84,6 @@ internal sealed class ForwardingController(
                 _status = new(ForwardingState.Starting, _status.Revision, Adapter: config.Name);
                 var active = await start(config, startup.Token).ConfigureAwait(false);
                 _session = active;
-                _config = config;
                 if (startup.IsCancellationRequested || active.Completion.IsCompleted)
                 {
                     await CloseAsync().ConfigureAwait(false);
@@ -90,7 +91,8 @@ internal sealed class ForwardingController(
                     throw new IOException("启动期间转发会话已结束。");
                 }
                 _status = new(ForwardingState.Running, _status.Revision + 1,
-                    DateTimeOffset.UtcNow, active.AdapterName, active.Forwarder, active.Dns);
+                    DateTimeOffset.UtcNow, active.AdapterName, active.Forwarder, active.Dns,
+                    Monitor: active.Monitor, Configuration: config);
                 _ = ObserveAsync(active);
             }
             catch (OperationCanceledException) when (startup.IsCancellationRequested && _session is null)
@@ -117,11 +119,11 @@ internal sealed class ForwardingController(
         try
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (_config is null)
+            if (_status.Configuration is not { } config)
                 throw new InvalidOperationException("转发尚未运行。");
-            if (!_config.CanReload(next))
+            if (!config.CanReload(next))
                 throw new InvalidOperationException("配置包含需要重新启动会话的变更。");
-            _config.Engine.ReloadJson(next.RoutingJson);
+            config.Engine.ReloadJson(next.RoutingJson);
             _status = _status with { Revision = _status.Revision + 1 };
         }
         finally { _gate.Release(); }
@@ -168,8 +170,7 @@ internal sealed class ForwardingController(
     {
         var active = _session!;
         _session = null;
-        _config = null;
-        _status = _status with { State = ForwardingState.Stopping };
+        _status = _status with { State = ForwardingState.Stopping, Configuration = null };
         try
         {
             await active.DisposeAsync().ConfigureAwait(false);

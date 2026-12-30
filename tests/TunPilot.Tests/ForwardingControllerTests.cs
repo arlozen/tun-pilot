@@ -1,5 +1,6 @@
 using System.Net.Sockets;
 using TunPilot.Core;
+using TunPilot.IPC;
 using TunPilot.Network;
 using TunPilot.Proxy;
 using TunPilot.Service;
@@ -28,6 +29,29 @@ public sealed class ForwardingControllerTests
     }
 
     private static RuntimeConfiguration Config => RuntimeConfiguration.Parse(Example);
+
+    [Theory]
+    [InlineData("blocked.example.com", "other.example", "Reload")]
+    [InlineData("TunPilot-Lab", "NewAdapter", "Restart")]
+    [InlineData("1048576", "8192", "RestartHost")]
+    public async Task ValidationChecksTheActiveSessionWithoutChangingIt(string before, string after, string action)
+    {
+        var directory = Directory.CreateTempSubdirectory("TunPilot-");
+        try
+        {
+            var path = Path.Combine(directory.FullName, "config.json");
+            var controller = new ForwardingController((_, _) => Task.FromResult<IForwardingSession>(new Session()));
+            await using var runtime = new ServiceRuntime(path, Config.Logging, controller);
+            await controller.StartAsync(Config);
+            File.WriteAllText(path, Example.Replace(before, after));
+            var report = await runtime.HandleAsync(new(ControlProtocol.Version, Guid.NewGuid(), "Validate"), default);
+            Assert.Equal(action, report.Configuration!.ApplyWith);
+            Assert.Equal("Running", report.Status!.State);
+            Assert.Equal(1, report.Status.Revision);
+            Assert.Equal(0, report.Status.CommandNumber);
+        }
+        finally { directory.Delete(recursive: true); }
+    }
 
     [Fact]
     public async Task DuplicateCommandsAndRestartKeepOnlyOneOwner()
