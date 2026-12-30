@@ -11,7 +11,7 @@ using static TunPilot.Network.TcpFlags;
 
 namespace TunPilot.Tests;
 
-public sealed class TunForwarderTests : IAsyncDisposable
+public sealed partial class TunForwarderTests : IAsyncDisposable
 {
     private readonly CancellationTokenSource _timeout = new(TimeSpan.FromSeconds(10));
     private readonly BlockingCollection<byte[]> _outgoing = [];
@@ -348,7 +348,8 @@ public sealed class TunForwarderTests : IAsyncDisposable
             Interlocked.Increment(ref Attempts);
             if (BlockTcp)
                 await Task.Delay(Timeout.Infinite, token);
-            return await new OutboundConnector().ConnectTcpAsync(outbound, (IPEndPoint)Listener.LocalEndpoint, token);
+            return await new OutboundConnector().ConnectTcpAsync(outbound,
+                outbound == Outbound.Direct ? (IPEndPoint)Listener.LocalEndpoint : target, token);
         }
 
         public ValueTask<IUdpAssociation> OpenUdpAsync(Outbound outbound, IPEndPoint target, CancellationToken token)

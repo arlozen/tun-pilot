@@ -62,8 +62,9 @@ async Task VerifySessionAsync(Func<DnsAssociationCache, Task>? resolve)
                 : [new(https.Address, 32), new(stun.Address, 32)]
         };
         var engine = RoutingEngine.FromJson(Rules(!domains));
-        var session = await WindowsForwardingSession.StartAsync(adapter, config, engine, cancellationToken: timeout.Token,
-            trustedDnsServers: [dnsServer.Address]);
+        // --verify-domains 单独验证 DNS 关联，不能让 ClientHello 提供名称。
+        var session = await WindowsForwardingSession.StartAsync(adapter, config, engine,
+            new ForwardingOptions { EnableDomainSniffing = !domains }, timeout.Token, [dnsServer.Address]);
         var forwarder = session.Forwarder;
         await using (session)
         {

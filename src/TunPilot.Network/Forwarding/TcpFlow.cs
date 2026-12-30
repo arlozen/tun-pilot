@@ -17,6 +17,8 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
     private uint _unacknowledged;
     private ushort _window = syn.Window;
     private bool _established, _localFin, _remoteFin;
+    private ReadOnlyMemory<byte> _prefix, _lastData;
+    private bool _lastFin;
     private long _retryAt;
     private int _retries;
 
@@ -26,14 +28,108 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
         ? TransportPacket.Tcp(key, TcpFlags.Rst | Ack, _next, _receiveNext)
         : syn.Reset(key);
 
+    private void StartHandshake()
+    {
+        _unacknowledged = _next;
+        Transmit(TcpFlags.Syn, []);
+    }
+
+    // 仅在出口依赖域名时提前应答 SYN。已确认的前缀由本连接保管，最后一段等出口写入后确认。
+    internal async Task<(SniffResult Source, string? Domain)?> SniffAsync(ChannelReader<TransportPacket> input,
+        CancellationTokenSource lifetime, ForwardingOptions options)
+    {
+        StartHandshake();
+        var sniffer = new TcpDomainSniffer();
+        byte[]? buffer = null;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        while (true)
+        {
+            TransportPacket segment;
+            try
+            {
+                deadline.Token.ThrowIfCancellationRequested();
+                segment = _established ? await input.ReadAsync(deadline.Token)
+                    : await ReadHandshakeAsync(input, deadline.Token);
+            }
+            catch (OperationCanceledException) when (_established && !lifetime.IsCancellationRequested)
+            {
+                return (SniffResult.Unknown, null);
+            }
+            if (segment.IsReset)
+            {
+                if (segment.Sequence == _receiveNext)
+                    return null;
+                continue;
+            }
+
+            bool opening = !_established;
+            if (!Accept(segment, out var data, out bool fin))
+                continue;
+            if (opening)
+            {
+                lifetime.CancelAfter(Timeout.Infinite);
+                deadline.CancelAfter(options.SniffTimeout);
+            }
+            if (data.IsEmpty && !fin)
+                continue;
+
+            // 首段足够时直接检查原包。收到后续分段才分配重组缓冲区。
+            var prefix = data[..Math.Min(data.Length, options.MaxSniffBytes - _prefix.Length)];
+            if (!_prefix.IsEmpty)
+            {
+                if (buffer is null)
+                {
+                    buffer = new byte[options.MaxSniffBytes];
+                    _prefix.CopyTo(buffer);
+                }
+                prefix.CopyTo(buffer.AsMemory(_prefix.Length));
+                prefix = buffer.AsMemory(0, _prefix.Length + prefix.Length);
+            }
+            var source = sniffer.Inspect(prefix.Span, out string? domain);
+            if (source != SniffResult.NeedMore || prefix.Length == options.MaxSniffBytes || fin)
+            {
+                // 保留完整末段，包括检查上限以外的字节。
+                _lastData = data;
+                _lastFin = fin;
+                return (source, domain);
+            }
+            _prefix = prefix;
+            _receiveNext += (uint)data.Length;
+            SendAck();
+        }
+    }
+
+    private async ValueTask<TransportPacket> ReadHandshakeAsync(ChannelReader<TransportPacket> input,
+        CancellationToken token)
+    {
+        while (true)
+        {
+            using var attempt = CancellationTokenSource.CreateLinkedTokenSource(token);
+            attempt.CancelAfter(TimeSpan.FromMilliseconds(Math.Max(1, _retryAt - Environment.TickCount64)));
+            try { return await input.ReadAsync(attempt.Token); }
+            catch (OperationCanceledException) when (!token.IsCancellationRequested) { Retry(Environment.TickCount64); }
+        }
+    }
+
     internal async Task RunAsync(Socket socket, ChannelReader<TransportPacket> input,
         CancellationTokenSource lifetime, TimeSpan idle)
     {
         var token = lifetime.Token;
         using var stream = new NetworkStream(socket);
         using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(250));
-        _unacknowledged = _next;
-        Transmit(TcpFlags.Syn, []);
+        if (!_established)
+            StartHandshake();
+        else
+        {
+            if (!_prefix.IsEmpty)
+            {
+                await stream.WriteAsync(_prefix, token);
+                observer?.Sent(_prefix.Span);
+                _prefix = default;
+            }
+            await DeliverAsync(_lastData, _lastFin, socket, stream, token);
+            _lastData = default;
+        }
 
         var packet = input.ReadAsync(token).AsTask();
         var tick = timer.WaitForNextTickAsync(token).AsTask();
@@ -57,8 +153,8 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
                     var segment = await packet;
                     if (segment.IsReset && segment.Sequence == _receiveNext)
                         return;
-                    if (!segment.IsReset)
-                        await ProcessAsync(segment, socket, stream, token);
+                    if (!segment.IsReset && Accept(segment, out var data, out bool fin))
+                        await DeliverAsync(data, fin, socket, stream, token);
                     lifetime.CancelAfter(idle);
                     if (_localFin && _remoteFin && _pending.Count == 0)
                         return;
@@ -99,19 +195,20 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
         }
     }
 
-    private async ValueTask ProcessAsync(TransportPacket segment, Socket socket, NetworkStream stream,
-        CancellationToken token)
+    private bool Accept(TransportPacket segment, out ReadOnlyMemory<byte> data, out bool fin)
     {
+        data = default;
+        fin = false;
         if ((segment.Flags & TcpFlags.Syn) != 0)
         {
             if (!_established && segment.IsSyn && segment.Sequence == syn.Sequence)
                 send(_pending.Peek().Bytes);
             else
                 SendAck();
-            return;
+            return false;
         }
         if ((segment.Flags & Ack) == 0)
-            return;
+            return false;
 
         // 按模 2^32 比较。乱序包不缓存，重复 ACK 让本机重发缺失的区间。
         int overlap = (int)(_receiveNext - segment.Sequence);
@@ -119,10 +216,10 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
             segment.Ack - _unacknowledged > _next - _unacknowledged)
         {
             SendAck();
-            return;
+            return false;
         }
         if (!_established && segment.Ack != _next)
-            return;
+            return false;
         _established = true;
         _window = segment.Window;
         if (segment.Ack != _unacknowledged)
@@ -132,12 +229,20 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
                 _pending.Dequeue();
             ScheduleRetry();
         }
-        bool fin = (segment.Flags & TcpFlags.Fin) != 0;
-        if (segment.Payload.IsEmpty && !fin)
+        fin = (segment.Flags & TcpFlags.Fin) != 0;
+        data = segment.Payload[overlap..];
+        if (!segment.Payload.IsEmpty && data.IsEmpty && !fin)
+            SendAck();
+        return true;
+    }
+
+    private async ValueTask DeliverAsync(ReadOnlyMemory<byte> data, bool fin, Socket socket, NetworkStream stream,
+        CancellationToken token)
+    {
+        if (data.IsEmpty && !fin)
             return;
         if (!_localFin)
         {
-            var data = segment.Payload[overlap..];
             if (!data.IsEmpty)
             {
                 // 只有成功写入出口才推进 ACK。队列满时由本机 TCP 重传，不能重复交付。

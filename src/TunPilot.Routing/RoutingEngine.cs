@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Net.Sockets;
 using TunPilot.Core;
 
 namespace TunPilot.Routing;
@@ -21,15 +22,37 @@ public sealed class RoutingEngine
 
     public void ReloadFile(string path) => ReloadJson(File.ReadAllText(path));
 
-    public RoutingDecision Route(ConnectionMetadata connection)
+    public RoutingDecision Route(ConnectionMetadata connection) => Route(_snapshot, connection, out _);
+
+    /// <summary>保留首次观测的规则和进程快照。只有域名规则可能参与匹配时才等待 TCP 首包。</summary>
+    public OutboundPlan Plan(ConnectionMetadata connection)
+    {
+        var snapshot = _snapshot;
+        var fallback = Route(snapshot, connection, out bool domainRule);
+        if (!domainRule || connection.Protocol != ProtocolType.Tcp || connection.DestinationPort == 53)
+            return new(fallback.Outbound);
+
+        return new(fallback.Outbound, domain =>
+        {
+            var actual = new ConnectionMetadata(connection.Protocol, connection.DestinationPort,
+                connection.DestinationAddress, domain,
+                connection.Process is null ? connection.ProcessName : null,
+                connection.Process is null ? connection.ProcessPath : null, connection.Process);
+            return Route(snapshot, actual, out _).Outbound;
+        });
+    }
+
+    private static RoutingDecision Route(RoutingSnapshot snapshot, ConnectionMetadata connection, out bool domainRule)
     {
         ArgumentNullException.ThrowIfNull(connection);
-        var snapshot = _snapshot;
+        domainRule = false;
         if (snapshot.DirectApps.Match(connection) is { } direct)
             return direct;
 
         foreach (var rule in snapshot.Rules)
         {
+            if (rule.Decision.RuleType is "DOMAIN" or "DOMAIN-SUFFIX")
+                domainRule = true;
             if (rule.Matches(connection))
                 return rule.Decision;
         }

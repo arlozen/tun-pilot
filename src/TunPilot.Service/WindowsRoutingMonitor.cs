@@ -1,3 +1,4 @@
+using TunPilot.Core;
 using TunPilot.Dns;
 using TunPilot.Network;
 using TunPilot.Routing;
@@ -27,12 +28,25 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
     public async ValueTask<(ConnectionOwnerResult Owner, RoutingDecision Decision)> InspectAsync(
         ConnectionKey connection, string? domain = null, CancellationToken cancellationToken = default)
     {
+        var (owner, metadata) = await ResolveAsync(connection, domain, cancellationToken).ConfigureAwait(false);
+        return (owner, _engine.Route(metadata));
+    }
+
+    internal async ValueTask<OutboundPlan> PlanAsync(ConnectionKey connection, CancellationToken cancellationToken)
+    {
+        var (_, metadata) = await ResolveAsync(connection, null, cancellationToken).ConfigureAwait(false);
+        return _engine.Plan(metadata);
+    }
+
+    private async ValueTask<(ConnectionOwnerResult Owner, ConnectionMetadata Metadata)> ResolveAsync(
+        ConnectionKey connection, string? domain, CancellationToken cancellationToken)
+    {
         ArgumentNullException.ThrowIfNull(connection);
         // DNS 服务器本身可能也提供应用服务。查询只按服务器端点和进程分流。
         if (connection.RemotePort != 53)
             domain ??= _dns?.Lookup(connection.RemoteAddress);
         var owner = await _resolver.ResolveAsync(connection, cancellationToken).ConfigureAwait(false);
-        return (owner, _engine.Route(owner.ToMetadata(domain)));
+        return (owner, owner.ToMetadata(domain));
     }
 
     public ValueTask DisposeAsync() => _processes.DisposeAsync();

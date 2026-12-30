@@ -12,11 +12,16 @@ public sealed record ForwardingOptions
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(10);
     public TimeSpan TcpIdleTimeout { get; init; } = TimeSpan.FromMinutes(10);
     public TimeSpan UdpIdleTimeout { get; init; } = TimeSpan.FromSeconds(60);
+    public bool EnableDomainSniffing { get; init; } = true;
+    public TimeSpan SniffTimeout { get; init; } = TimeSpan.FromSeconds(1);
+    public int MaxSniffBytes { get; init; } = 16 * 1024;
 
     internal void Validate()
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(MaxConnections);
-        foreach (var timeout in new[] { ConnectTimeout, TcpIdleTimeout, UdpIdleTimeout })
+        if (MaxSniffBytes is < 1 or > 65536)
+            throw new ArgumentOutOfRangeException(nameof(MaxSniffBytes));
+        foreach (var timeout in new[] { ConnectTimeout, TcpIdleTimeout, UdpIdleTimeout, SniffTimeout })
             if (timeout.TotalMilliseconds is < 1 or > int.MaxValue)
                 throw new ArgumentOutOfRangeException(nameof(timeout));
     }
@@ -28,7 +33,7 @@ public sealed class TunForwarder
     private readonly record struct FlowId(ProtocolType Protocol, IPAddress Local, int LocalPort, IPAddress Remote, int RemotePort);
     private sealed record Flow(ChannelWriter<TransportPacket> Writer, Task Completion);
 
-    private readonly Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> _route;
+    private readonly Func<ConnectionKey, CancellationToken, ValueTask<OutboundPlan>> _route;
     private readonly IOutboundConnector _connector;
     private readonly ForwardingOptions _options;
     private readonly Func<ConnectionKey, bool>? _canReuseDirectUdp;
@@ -37,6 +42,7 @@ public sealed class TunForwarder
     private readonly Lock _gate = new();
     private int _running;
     private long _direct, _proxied, _rejected, _failed, _dropped;
+    private long _tlsSni, _httpHost, _sniffFallbacks;
     private volatile Exception? _lastError;
 
     public int ActiveConnections { get { lock (_gate) return _flows.Count; } }
@@ -45,9 +51,21 @@ public sealed class TunForwarder
     public long RejectedConnections => Interlocked.Read(ref _rejected);
     public long FailedConnections => Interlocked.Read(ref _failed);
     public long DroppedPackets => Interlocked.Read(ref _dropped);
+    public long TlsSniConnections => Interlocked.Read(ref _tlsSni);
+    public long HttpHostConnections => Interlocked.Read(ref _httpHost);
+    public long SniffFallbacks => Interlocked.Read(ref _sniffFallbacks);
     public Exception? LastError => _lastError;
 
     public TunForwarder(Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> route,
+        IOutboundConnector connector, ForwardingOptions? options = null,
+        Func<ConnectionKey, bool>? canReuseDirectUdp = null, Func<ConnectionKey, IFlowObserver?>? observe = null)
+        : this(async (key, token) => new OutboundPlan(await route(key, token)),
+            connector, options, canReuseDirectUdp, observe)
+    {
+        ArgumentNullException.ThrowIfNull(route);
+    }
+
+    public TunForwarder(Func<ConnectionKey, CancellationToken, ValueTask<OutboundPlan>> route,
         IOutboundConnector connector, ForwardingOptions? options = null,
         Func<ConnectionKey, bool>? canReuseDirectUdp = null, Func<ConnectionKey, IFlowObserver?>? observe = null)
     {
@@ -153,25 +171,47 @@ public sealed class TunForwarder
             {
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop);
                 lifetime.CancelAfter(_options.ConnectTimeout);
-                var outbound = await _route(key, lifetime.Token);
+                var plan = await _route(key, lifetime.Token);
+                var outbound = plan.Fallback;
+                if (key.Protocol == ProtocolType.Tcp && key.RemotePort != 53 &&
+                    _options.EnableDomainSniffing && plan.ByDomain is { } byDomain)
+                {
+                    tcp = new TcpFlow(key, first, send, _observe?.Invoke(key));
+                    var sniffed = await tcp.SniffAsync(input, lifetime, _options);
+                    if (sniffed is null) // 本机已复位连接。
+                        return;
+                    lifetime.Token.ThrowIfCancellationRequested();
+                    var (source, domain) = sniffed.Value;
+                    if (domain is not null)
+                    {
+                        outbound = byDomain(domain);
+                        if (source == SniffResult.TlsSni)
+                            Interlocked.Increment(ref _tlsSni);
+                        else
+                            Interlocked.Increment(ref _httpHost);
+                    }
+                    else
+                        Interlocked.Increment(ref _sniffFallbacks);
+                    lifetime.CancelAfter(_options.ConnectTimeout);
+                }
                 if (outbound == Outbound.Reject)
                 {
                     Interlocked.Increment(ref _rejected);
                     if (key.Protocol == ProtocolType.Tcp)
-                        send(first.Reset(key));
+                        send(tcp?.Reset() ?? first.Reset(key));
                     return;
                 }
-                var observer = _observe?.Invoke(key);
                 if (key.Protocol == ProtocolType.Tcp)
                 {
                     using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
                     CountOpen(outbound);
                     lifetime.CancelAfter(_options.TcpIdleTimeout);
-                    tcp = new TcpFlow(key, first, send, observer);
+                    tcp ??= new TcpFlow(key, first, send, _observe?.Invoke(key));
                     await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
                     return;
                 }
 
+                var observer = _observe?.Invoke(key);
                 await using var udp = await _connector.OpenUdpAsync(outbound, target, lifetime.Token);
                 CountOpen(outbound);
                 await udp.SendAsync(first.Payload, lifetime.Token);

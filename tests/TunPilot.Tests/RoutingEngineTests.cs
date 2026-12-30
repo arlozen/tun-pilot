@@ -10,6 +10,46 @@ namespace TunPilot.Tests;
 public sealed class RoutingEngineTests
 {
     [Fact]
+    public void OnlyTcpFlowsThatReachDomainRulesNeedSniffing()
+    {
+        var engine = RoutingEngine.FromJson("""
+            {
+              "directApps": [{"type":"PROCESS-NAME","value":"parent.exe"}],
+              "outbounds": [{"name":"Lab","type":"socks5","host":"proxy.example","port":1080}],
+              "rules": [
+                {"type":"IP-CIDR","value":"192.0.2.0/24","outbound":"REJECT"},
+                {"type":"DOMAIN","value":"site.example","outbound":"Lab"},
+                {"type":"PROCESS-NAME","value":"app.exe","outbound":"REJECT"},
+                {"type":"MATCH","outbound":"Lab"}
+              ]
+            }
+            """);
+        var ip = IPAddress.Parse("198.51.100.1");
+        var parent = new ProcessSnapshot(new(101, DateTimeOffset.UnixEpoch), "parent.exe");
+        var child = new ProcessSnapshot(new(102, DateTimeOffset.UnixEpoch), "app.exe", parent: parent);
+        var inherited = engine.Plan(new(ProtocolType.Tcp, 80, ip, process: child));
+        Assert.Same(Outbound.Direct, inherited.Fallback);
+        Assert.Null(inherited.ByDomain);
+        Assert.Null(engine.Plan(new(ProtocolType.Tcp, 80, IPAddress.Parse("192.0.2.7"))).ByDomain);
+        Assert.Null(engine.Plan(new(ProtocolType.Tcp, 53, ip)).ByDomain);
+        Assert.Null(engine.Plan(new(ProtocolType.Udp, 443, ip)).ByDomain);
+        Assert.Null(WithRule("DST-PORT", "80").Plan(new(ProtocolType.Tcp, 443, ip)).ByDomain);
+
+        var app = new ProcessSnapshot(child.Identity, "app.exe");
+        foreach (var metadata in new ConnectionMetadata[]
+        {
+            new(ProtocolType.Tcp, 443, ip, "site.example", process: app),
+            new(ProtocolType.Tcp, 443, ip, "site.example", processName: "app.exe")
+        })
+        {
+            var plan = engine.Plan(metadata);
+            Assert.Equal("Lab", plan.Fallback.Name);
+            Assert.NotNull(plan.ByDomain);
+            Assert.Same(Outbound.Reject, plan.ByDomain("other.example"));
+        }
+    }
+
+    [Fact]
     public void ExampleSelectsFirstMatchAndReturnsItsEndpointAndReason()
     {
         var engine = RoutingEngine.FromFile(Path.Combine(AppContext.BaseDirectory, "examples", "routing.json"));

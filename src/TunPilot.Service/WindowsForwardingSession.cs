@@ -32,11 +32,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
         var monitor = new WindowsRoutingMonitor(engine, dns);
         try
         {
-            var forwarder = new TunForwarder(async (key, token) =>
-            {
-                var (_, decision) = await monitor.InspectAsync(key, cancellationToken: token).ConfigureAwait(false);
-                return decision.Outbound;
-            }, connector, options, monitor.CanReuseUdpBinding,
+            var forwarder = new TunForwarder(monitor.PlanAsync, connector, options, monitor.CanReuseUdpBinding,
                 key => dns.Observe(key.Protocol, key.RemoteAddress, key.RemotePort));
             adapter.ConfigureNetwork(configuration, cancellationToken);
             return new WindowsForwardingSession(adapter, monitor, forwarder, dns, cancellationToken);
