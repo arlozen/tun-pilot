@@ -2,7 +2,7 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.10 支持 Windows 服务和独立控制台，统一管理配置、转发会话和运行状态。** TCP 可以从 TLS SNI 和明文 HTTP Host 提取域名。IPv4、IPv6 单播 TCP 和 UDP 支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
+**v0.11 提供本机 IPC 和独立命令行客户端，可控制 Windows 服务或控制台中的转发会话，查看实时状态和近期分流决策。** TCP 可以从 TLS SNI 和明文 HTTP Host 提取域名。IPv4、IPv6 单播 TCP 和 UDP 支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
 服务端可以独立运行，桌面端仍为类库。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 程序不修改系统代理、DNS 或防火墙。
 
@@ -16,7 +16,7 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，以及临时回环 TCP、UDP、DNS 和 SOCKS5 测试端点。默认测试不读取系统连接表、不启用 ETW，不需要公网、管理员权限、虚拟网卡、VPN 账号或外部代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。在 Windows 上运行 xUnit 测试，使用本地配置、随机名称的本机管道、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，以及临时回环 TCP、UDP、DNS 和 SOCKS5 测试端点。默认测试不读取系统连接表、不启用 ETW，不需要公网、管理员权限、虚拟网卡、VPN 账号或外部代理。
 
 ## 运行配置
 
@@ -39,6 +39,32 @@ dotnet run --no-build --project src/TunPilot.Service -- --console --config C:\Tu
 
 状态写入配置路径加 `.status.json`，事件写入同路径加 `.log`，达到上限轮换至 `.log.1`。每次会话独立统计去重后的应用载荷、过滤与丢包原因和可唯一关联的 DNS 地址数。`LastProxyAttempt` 只报告最近一次代理建连结果。停止后保留上一会话统计，进程强退时文件可能过期，请核对时间戳和 PID。
 
+## 命令行控制与运行诊断
+
+在 Windows 测试虚拟机内先启动上面的控制台或下文的 Windows 服务。打开另一个管理员 PowerShell，在仓库根目录运行以下命令。CLI 本身不加载驱动。服务和提权运行的控制台仅允许本机管理员与 SYSTEM 连接，普通权限控制台仅允许同一用户连接。
+
+```powershell
+dotnet run --no-build --project src/TunPilot.Cli -- --help
+dotnet run --no-build --project src/TunPilot.Cli -- status
+dotnet run --no-build --project src/TunPilot.Cli -- diagnostics --json
+```
+
+每条命令均可在末尾加 `--json`。成功时返回包含 `RequestId`、`Version`、`Status` 和相应诊断字段的单行对象。`watch` 每次输出一行。顶层 `Error` 表示本次请求失败，`Status.Error` 表示会话故障，`Status.CommandError` 记录最近一次控制操作的错误。`PublishError` 表示写入状态或日志失败，此时请查询实时状态确认命令是否已经生效。
+
+| 命令 | 行为 |
+| --- | --- |
+| `status`、`watch` | 立即读取内存状态，或每秒读取一次，Ctrl+C 结束观察 |
+| `start`、`stop`、`restart`、`reload` | 等待转发启动、停止、重启或规则热重载完成。不会启停 Windows 服务本身 |
+| `validate` | 校验宿主当前指定的配置文件，不应用变更。检查其他文件用服务端的 `--validate-config` |
+| `logs` | 当前进程最近 32 条命令和事件，按时间从早到晚排列 |
+| `routes` | 当前或刚停止会话最近 32 条分流决策，包含协议、目标端口、进程归属状态、域名来源、规则位置和出口类型 |
+| `diagnostics` | 汇总状态、配置检查、进程监视模式和错误、事件及分流记录。即使文件无效也可取回报告 |
+
+- 只读命令不改写状态文件、命令序号或事件记录。`Configuration` 描述当前文件，`ApplyWith` 给出应用该文件的方式，可能为 `Start`、`Reload`、`Restart`、`RestartHost`（重启服务进程或控制台）或 `Wait`（等待过渡状态结束）。它不判断文件是否改过，也不探测上游可达性。
+- `Routes` 记录最终选择，出口建连结果见 `Status.Traffic`。域名来源为 `Dns`、`Sniffed` 或 `None`。规则下标对应决策时的 `directApps` 或 `rules`，热重载前后的记录可同时存在。近期分流记录仅存于内存，不包含进程路径、地址、域名、规则值、代理名称或载荷。状态仍含主机进程 PID、时间和网卡名称，请勿提交实际诊断数据。
+- 退出码为 0 表示请求成功，1 表示服务端返回错误，2 表示参数错误，3 表示连接或响应超时、断连，4 表示拒绝访问，5 表示响应格式或版本不匹配，130 表示取消一次性请求。客户端本地错误的 JSON 只含 `Error`。连接最多等待 2 秒，发送及等待响应共 45 秒。断开或取消等待不会撤回已送达的命令，请先用 `status` 核实，再决定是否重试。
+- [ControlClient](src/TunPilot.IPC/ControlClient.cs) 通过本机命名管道 `TunPilot.Control` 通信，无需打开 TCP 端口。[协议版本 1](src/TunPilot.IPC/ControlProtocol.cs) 每连接一问一答，4 字节小端长度后跟 UTF-8 JSON。请求最多 1024 字节，响应最多 65536 字节。请求使用非空 GUID 和 [ControlCommand](src/TunPilot.IPC/ControlMessages.cs) 的准确名称。服务仅操作启动时指定的文件，拒绝额外字段和未知命令。
+
 ## Windows 服务
 
 仅在已建立检查点的 Windows 11 x64 测试虚拟机内以管理员权限执行。安装 .NET 10，先按下文校验并解压 Wintun 到 `artifacts/wintun-sdk`。从仓库根目录发布到一个新的、仅管理员和 SYSTEM 可写的目录。服务以 LocalSystem 运行，请保护可执行文件、配置、日志和所有父目录，勿使用普通用户可写目录。配置使用绝对路径。服务与控制台共用全局单实例限制。
@@ -49,6 +75,8 @@ $app = Join-Path $env:ProgramFiles 'TunPilot'
 if ((Test-Path $app) -or (Get-Service TunPilot -ErrorAction SilentlyContinue)) { throw 'Already installed' }
 dotnet publish src/TunPilot.Service -c Release --self-contained false -o $app
 if ($LASTEXITCODE) { throw 'Publish failed' }
+dotnet publish src/TunPilot.Cli -c Release --self-contained false -o "$app\cli"
+if ($LASTEXITCODE) { throw 'CLI publish failed' }
 Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
 Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app\Wintun-LICENSE.txt"
 Copy-Item examples/config.json "$app\config.json"
@@ -57,10 +85,14 @@ if ($LASTEXITCODE) { throw 'Invalid configuration' }
 $bin = '"{0}\TunPilot.Service.exe" --service --config "{0}\config.json"' -f $app
 New-Service -Name TunPilot -BinaryPathName $bin -StartupType Manual
 Start-Service TunPilot
-Get-Content "$app\config.json.status.json" -Raw | ConvertFrom-Json
+$cli = "$app\cli\TunPilot.Cli.exe"
+& $cli validate
+& $cli status --json | ConvertFrom-Json
 ```
 
-示例启动后 Windows 服务为 Running，转发为 Stopped。先将示例代理和路由替换为可达的实验配置并重新校验。通过管理员 PowerShell 中的 `sc.exe control TunPilot 128` 启动转发。命令返回只表示请求已送达，每次操作后等状态文件的 `CommandNumber` 更新，核对 `LastCommand`、`State`、`Revision` 和 `CommandError`。服务重启后序号重新计数。发生会话故障时检查 `Error` 和系统中网卡、路由的实际状态。
+示例启动后 Windows 服务为 Running，转发为 Stopped。先将示例代理和路由替换为可达的实验配置并重新校验。执行 `& $cli start` 启动转发，用 `& $cli routes` 查看测试连接，执行 `& $cli stop` 停止转发并检查网卡和路由恢复。
+
+兼容原有服务控制码。例如 `sc.exe control TunPilot 128` 启动转发。控制码返回只表示请求已送达，每次操作后等状态文件的 `CommandNumber` 更新，核对 `LastCommand`、`State`、`Revision` 和 `CommandError`。服务重启后序号重新计数。发生会话故障时检查 `Error` 和系统中网卡、路由的实际状态。
 
 | 控制码 | 功能 |
 | --- | --- |
@@ -475,8 +507,9 @@ foreach (var id in new[] { child, standalone })
 | 项目 | 职责 |
 | --- | --- |
 | [TunPilot.Desktop](src/TunPilot.Desktop/) | Windows 桌面端，编辑配置、展示状态 |
+| [TunPilot.Cli](src/TunPilot.Cli/) | 本机命令行控制、状态观察、配置检查和运行诊断 |
 | [TunPilot.Service](src/TunPilot.Service/) | Windows 服务与控制台，校验配置，组装进程监视、连接归属、分流与出口，管理转发和状态 |
-| [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
+| [TunPilot.IPC](src/TunPilot.IPC/) | 独立的命名管道客户端、协议和消息契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
 | [TunPilot.Network](src/TunPilot.Network/) | Wintun、双栈地址与路由、接管与恢复、IP 包收发、TCP/UDP 转发、TLS SNI 和 HTTP Host 嗅探、出口接口选择、Windows 进程监视和连接归属 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
@@ -484,7 +517,7 @@ foreach (var id in new[] { child, standalone })
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | DIRECT 和无认证 SOCKS5 的 TCP 连接及 UDP 关联 |
 | [TunPilot.Tests](tests/TunPilot.Tests/) | 核心模块、服务配置、生命周期和运行状态的自动化测试 |
 
-桌面端只引用 IPC。服务端引用 IPC、Core 和四个功能模块。Network、Routing、Dns、Proxy 分别依赖 Core，彼此独立。Core 和 IPC 均无项目依赖。
+桌面端和命令行客户端各自只引用 IPC。服务端引用 IPC、Core 和四个功能模块。Network、Routing、Dns、Proxy 分别依赖 Core，彼此独立。Core 和 IPC 均无项目依赖。
 
 ## 开发约定
 

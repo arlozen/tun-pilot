@@ -17,6 +17,7 @@
     <ProjectReference Include="../../src/TunPilot.Dns/TunPilot.Dns.csproj" />
     <ProjectReference Include="../../src/TunPilot.Proxy/TunPilot.Proxy.csproj" />
     <ProjectReference Include="../../src/TunPilot.IPC/TunPilot.IPC.csproj" />
+    <ProjectReference Include="../../src/TunPilot.Cli/TunPilot.Cli.csproj" />
     <ProjectReference Include="../../src/TunPilot.Service/TunPilot.Service.csproj" />
   </ItemGroup>
 
