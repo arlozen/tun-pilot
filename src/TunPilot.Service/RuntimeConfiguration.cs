@@ -47,6 +47,7 @@ internal sealed class RuntimeConfiguration
     public LogOptions Logging { get; }
     public string RoutingJson { get; }
     public RoutingEngine Engine { get; }
+    private readonly HashSet<string> _startupHosts;
 
     public static RuntimeConfiguration Load(string path) => Parse(File.ReadAllText(path));
 
@@ -91,6 +92,7 @@ internal sealed class RuntimeConfiguration
         {
             throw Invalid("$.routing" + error.Path?.TrimStart('$'), error.Message);
         }
+        _startupHosts = Engine.Proxies.Select(proxy => proxy.Host).ToHashSet(StringComparer.OrdinalIgnoreCase);
     }
 
     // 只替换规则与出口。会话创建时解析过的域名才可以出现在热重载中。
@@ -103,7 +105,7 @@ internal sealed class RuntimeConfiguration
         (TrustedDnsServers is null ? next.TrustedDnsServers is null :
             next.TrustedDnsServers is not null && TrustedDnsServers.SequenceEqual(next.TrustedDnsServers)) &&
         next.Engine.Proxies.All(proxy => IPAddress.TryParse(proxy.Host, out _) ||
-            Engine.Proxies.Any(original => original.Host == proxy.Host));
+            _startupHosts.Contains(proxy.Host));
 
     private static IPNetwork[] Prefixes(string?[] entries, string path) =>
         entries.Select((value, i) =>

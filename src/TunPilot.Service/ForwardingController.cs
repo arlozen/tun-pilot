@@ -1,0 +1,175 @@
+using TunPilot.Network;
+
+namespace TunPilot.Service;
+
+internal enum ForwardingState { Stopped, Starting, Running, Stopping, Faulted }
+
+internal interface IForwardingSession : IAsyncDisposable
+{
+    Task Completion { get; }
+    TunForwarder Forwarder { get; }
+}
+
+/// <summary>自有网卡在转发器停止、网络恢复和监视器释放之后关闭。</summary>
+internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSession session) : IForwardingSession
+{
+    public Task Completion => session.Completion;
+    public TunForwarder Forwarder => session.Forwarder;
+
+    public static async Task<IForwardingSession> StartAsync(RuntimeConfiguration config, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        var adapter = WintunAdapter.Create(config.Name);
+        try
+        {
+            adapter.StartSession();
+            var session = await WindowsForwardingSession.StartAsync(adapter, config.Network, config.Engine,
+                config.Forwarding, token, config.TrustedDnsServers).ConfigureAwait(false);
+            return new OwnedSession(adapter, session);
+        }
+        catch
+        {
+            adapter.Dispose();
+            throw;
+        }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        try { await session.DisposeAsync().ConfigureAwait(false); }
+        finally { adapter.Dispose(); }
+    }
+}
+
+internal sealed record ForwardingStatus(ForwardingState State, long Revision = 0,
+    DateTimeOffset? StartedAt = null, string? Adapter = null, TunForwarder? Forwarder = null, Exception? Error = null);
+
+/// <summary>命令按序执行。停止可以打断正在进行的启动，旧会话的完成通知不能停止新会话。</summary>
+internal sealed class ForwardingController(
+    Func<RuntimeConfiguration, CancellationToken, Task<IForwardingSession>> start) : IAsyncDisposable
+{
+    private readonly SemaphoreSlim _gate = new(1);
+    private readonly Lock _sync = new();
+    private CancellationTokenSource? _starting;
+    private IForwardingSession? _session;
+    private RuntimeConfiguration? _config;
+    private bool _disposed;
+    private volatile ForwardingStatus _status = new(ForwardingState.Stopped);
+
+    public ForwardingStatus Status => _status;
+
+    public async Task StartAsync(RuntimeConfiguration config, bool restart = false)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_session is not null && !restart)
+                return;
+            using var startup = new CancellationTokenSource();
+            lock (_sync) _starting = startup;
+            try
+            {
+                if (_session is not null)
+                    await CloseAsync().ConfigureAwait(false);
+
+                _status = new(ForwardingState.Starting, _status.Revision, Adapter: config.Name);
+                var active = await start(config, startup.Token).ConfigureAwait(false);
+                _session = active;
+                _config = config;
+                if (startup.IsCancellationRequested || active.Completion.IsCompleted)
+                {
+                    await CloseAsync().ConfigureAwait(false);
+                    startup.Token.ThrowIfCancellationRequested();
+                    throw new IOException("启动期间转发会话已结束。");
+                }
+                _status = new(ForwardingState.Running, _status.Revision + 1,
+                    DateTimeOffset.UtcNow, config.Name, active.Forwarder);
+                _ = ObserveAsync(active);
+            }
+            catch (OperationCanceledException) when (startup.IsCancellationRequested && _session is null)
+            {
+                _status = new(ForwardingState.Stopped, _status.Revision);
+                throw;
+            }
+            catch (Exception error)
+            {
+                _status = new(ForwardingState.Faulted, _status.Revision, Error: error);
+                throw;
+            }
+            finally
+            {
+                lock (_sync) _starting = null;
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async Task ReloadAsync(RuntimeConfiguration next)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_config is null)
+                throw new InvalidOperationException("转发尚未运行。");
+            if (!_config.CanReload(next))
+                throw new InvalidOperationException("配置包含需要重新启动会话的变更。");
+            _config.Engine.ReloadJson(next.RoutingJson);
+            _status = _status with { Revision = _status.Revision + 1 };
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task ObserveAsync(IForwardingSession active)
+    {
+        await active.Completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (active != _session)
+                return;
+            Exception failure = active.Completion.Exception?.GetBaseException()
+                ?? new IOException("转发会话意外结束。");
+            try { await CloseAsync().ConfigureAwait(false); }
+            catch { return; } // CloseAsync 已记录故障。
+            _status = _status with { State = ForwardingState.Faulted, Error = failure };
+        }
+        finally { _gate.Release(); }
+    }
+
+    public Task StopAsync() => StopAsync(dispose: false);
+
+    private async Task StopAsync(bool dispose)
+    {
+        lock (_sync) _starting?.Cancel();
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            _disposed |= dispose;
+            if (_session is not null)
+                await CloseAsync().ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async Task CloseAsync()
+    {
+        var active = _session!;
+        _session = null;
+        _config = null;
+        _status = _status with { State = ForwardingState.Stopping };
+        try
+        {
+            await active.DisposeAsync().ConfigureAwait(false);
+            _status = _status with { State = ForwardingState.Stopped, Adapter = null };
+        }
+        catch (Exception error)
+        {
+            _status = _status with { State = ForwardingState.Faulted, Error = error };
+            throw;
+        }
+    }
+
+    public ValueTask DisposeAsync() => new(StopAsync(dispose: true));
+}
