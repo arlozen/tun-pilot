@@ -2,9 +2,9 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.5 支持通过 Wintun 收发原始 IPv4 和 IPv6 数据包，解析包头并提取 TCP、UDP 出站连接。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
+**v0.6 支持为临时 Wintun 网卡配置 IPv4 和 IPv6 地址，按网段或默认路由接管流量，排除上游地址并恢复网络。** 只有显式调用网卡接口时才会加载 `wintun.dll`。首次创建网卡可能安装驱动。构建和默认测试不加载 Wintun。
 
-桌面端和服务端仍为类库。收发、进程监视和模拟分流均由调用方显式启动。库不会自动配置地址、路由或 DNS，也不会接管系统流量或转发连接。`DIRECT` 和代理出口仅表示决策结果。
+桌面端和服务端仍为类库。收发、接管、进程监视和模拟分流均由调用方显式启动。**进入 TUN 的数据包需要调用方处理。当前版本未实现连接转发，接管默认流量会中断未处理的连接。** `DIRECT` 和代理出口仅表示决策结果。库不修改系统代理、DNS 或防火墙。
 
 ## 构建与测试
 
@@ -16,7 +16,7 @@ dotnet build TunPilot.sln --no-restore
 dotnet test TunPilot.sln --no-build
 ```
 
-可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
+可以直接用 IDE 打开 [TunPilot.sln](TunPilot.sln)。xUnit 测试使用本地配置、模拟进程事件、构造的连接表和 IP 包、Wintun 和网络配置替身，不读取本机连接、不启用 ETW。构建与测试不需要管理员权限、虚拟网卡、VPN 账号或正在运行的代理。
 
 ## Wintun 网卡与会话
 
@@ -25,7 +25,43 @@ dotnet test TunPilot.sln --no-build
 - `Create(name)` 创建临时网卡，`IsOwner` 为 `true`。创建前若发现同名网络接口会拒绝创建。请使用独立名称，避免多个进程同时创建同名网卡。
 - `Open(name)` 只打开已有 Wintun 网卡。可以用 `Luid` 核对接口身份。释放打开句柄不移除网卡，创建句柄应存活到所有使用者退出。
 - `StartSession()` 默认环形缓冲区容量为 4 MiB，可指定 128 KiB 到 64 MiB 之间的 2 的幂字节数。同一句柄已有活动会话时重复启动会抛出异常。`StopSession()` 可重复调用，停止后可再次启动。
-- `Dispose()` 先结束会话，再关闭句柄。关闭创建句柄会移除网卡，保留驱动包。原生调用失败可通过 `Win32Exception.NativeErrorCode` 诊断。
+- `Dispose()` 先恢复网络配置、结束会话，再关闭句柄。关闭创建句柄会移除网卡，保留驱动包。原生调用失败可通过 `Win32Exception.NativeErrorCode` 诊断。
+
+### 配置地址、接管与恢复
+
+在 Windows 测试虚拟机中以管理员身份运行。选择未使用的网段，先建立检查点。以下示例只接管一个测试网段，排除其中一个上游地址。实际应用应在配置生效期间读取和处理数据包。
+
+```csharp
+using System.Net;
+using TunPilot.Network;
+
+using var adapter = WintunAdapter.Create("TunPilot-Lab");
+adapter.StartSession();
+adapter.ConfigureNetwork(new TunNetworkConfiguration
+{
+    Addresses = [new TunAddress(IPAddress.Parse("192.0.2.1"), 30)],
+    Routes = [IPNetwork.Parse("198.51.100.0/24")],
+    ExcludedRoutes = [IPNetwork.Parse("198.51.100.3/32")],
+    RouteMetric = 7
+});
+// 在此处理进入 TUN 的包。恢复后仍可在当前会话上重新配置。
+adapter.RestoreNetwork();
+```
+
+[TunNetworkConfiguration](src/TunPilot.Network/TunNetworkConfiguration.cs) 只应用在本句柄创建且已启动会话的网卡上。`Open` 得到的句柄不能配置网络。单独调用 `StartSession()` 不会接管流量。
+
+- `Addresses` 至少一个本地单播地址，每个地址族最多一个。IPv4 前缀长度为 1 至 32，IPv6 为 1 至 128。Windows 会添加对应的直连路由。只配置地址时可省略 `Routes`。直连网段与已有非默认路由重叠时，操作会在写入前失败。
+- `Routes` 接受互不重叠的目的网段，每项都需要同地址族的本地地址。请勿重复指定网卡已直连的网段。`RouteMetric` 默认为 1，不含接口跃点数。
+- 需要接管默认流量时，显式指定 `0.0.0.0/0` 或 `::/0`，双栈需同时指定两项。[路由规划器](src/TunPilot.Network/TunRoutePlan.cs) 将每条默认路由拆成两个 `/1`。原有 `/0` 保持不变，更具体的路由仍优先，例如局域网直连路由。请求的前缀或默认接管所需的 `/1` 已存在时，配置会失败。
+- `ExcludedRoutes` 必须落在接管范围内，不能与网卡直连网段相交。用 `/32` 或 `/128` 排除已解析的上游 IP，可以避免上游连接再次进入 TUN。规划时从接管前缀中扣除绕行范围，在已有更具体路由的边界停止拆分。最多生成 4096 条路由。绕行保留原选路，原本不可达的地址仍不可达。上游地址或网络环境改变后应恢复并重新配置。
+
+[Windows IP Helper 调用](src/TunPilot.Network/Windows/WindowsTunNetwork.cs) 通过网卡 LUID 增删临时条目，不向物理网卡写入路由。配置会等待地址进入 `Preferred` 状态，两个地址族共用 10 秒等待时间，之后才添加接管路由。`ConfigureNetwork` 的取消令牌只用于应用过程。
+
+**恢复方式**
+
+1. `RestoreNetwork()` 先逆序删除本次添加的路由，再删除地址，保留活动会话。`StopSession()` 和 `Dispose()` 也会自动尝试恢复。已恢复时重复调用不会再次删除条目。
+2. 应用中途失败或取消时，库会回滚已成功的步骤。清理某一项失败时仍会尝试清理其余项，通过 `AggregateException` 报告错误。句柄未释放且 `HasNetworkChanges` 仍为 `true` 时可再次调用 `RestoreNetwork()` 重试未完成的项。恢复前不能再次应用配置。
+3. 进程被强制结束时不会执行托管清理。所有变更都限定在临时网卡上，依靠 Windows 移除设备后撤销。在测试虚拟机中核对网卡消失、原路由恢复，如有残留或网络异常，恢复测试前的虚拟机检查点。
 
 ### 收发和解析 IP 包
 
@@ -52,7 +88,7 @@ static ConnectionKey? ReadConnection(WintunAdapter adapter, CancellationToken ca
 
 ### 在 Windows 11 x64 测试虚拟机中验证
 
-**仅在测试虚拟机内运行以下步骤。** 先建立检查点，从 [Wintun 官网](https://www.wintun.net/) 获取 0.14.1 压缩包，放到仓库根目录的 `artifacts/wintun-0.14.1.zip`。在虚拟机的管理员 PowerShell 中从仓库根目录执行。
+**仅在测试虚拟机内运行以下步骤。最后一项测试会短暂中断虚拟机的其他连接，请使用虚拟机控制台或 PowerShell Direct。** 先建立检查点，从 [Wintun 官网](https://www.wintun.net/) 获取 0.14.1 压缩包，放到仓库根目录的 `artifacts/wintun-0.14.1.zip`。在虚拟机的管理员 PowerShell 中从仓库根目录执行。
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -67,17 +103,21 @@ Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
 Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app/Wintun-LICENSE.txt"
 & "$app/InspectWintun.exe" --verify-packets
 if ($LASTEXITCODE) { throw 'Wintun verification failed' }
+& "$app/InspectWintun.exe" --verify-takeover
+if ($LASTEXITCODE) { throw 'Traffic takeover verification failed' }
 ```
 
-[验证程序](examples/InspectWintun.cs) 使用随机网卡名连续验证两轮。每轮检查按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。仅验证生命周期时改用 `--verify`。没有指定这两个选项之一时不会加载驱动。
+[验证程序](examples/InspectWintun.cs) 使用随机网卡名连续验证两轮。每轮检查按名打开后 LUID 一致、Windows 接口随会话启停和重启改变状态、释放后网卡消失且再次打开返回 `ERROR_NOT_FOUND`。退出码 0 表示两轮通过。仅验证生命周期时改用 `--verify`。没有指定有效选项时不会加载驱动。
 
-`--verify-packets` 额外在临时网卡的 `ActiveStore` 配置 `192.0.2.1/30` 和 `2001:db8:5::1/126`，系统会生成对应的直连路由。请选择未占用这些网段的双栈测试虚拟机。程序核对到同网段测试地址的路由后，在 IPv4 和 IPv6 上分别验证以下行为。
+`--verify-packets` 通过 `ConfigureNetwork` 配置 `192.0.2.1/30` 和 `2001:db8:5::1/126`，系统会生成对应的直连路由。请选择未占用这些网段的双栈测试虚拟机。程序让 Windows 选择源地址，在 IPv4 和 IPv6 上分别验证以下行为。
 
 - 捕获 UDP 数据报，核对五元组和随机载荷，交换地址与端口写回网卡，由原套接字验证回包。
 - 捕获 TCP SYN 并核对五元组，随后取消连接尝试。
 - 捕获带随机载荷的 ICMP 或 ICMPv6 Echo 请求，构造应答后写回网卡，由 `Ping` 核对结果。
 
-双栈验证后还会检查取消读取。所有收发均使用测试网段，不建立到外网的连接。释放临时网卡时一并清理地址和对应路由。
+双栈验证后还会检查取消读取。释放临时网卡时一并清理地址和对应路由。
+
+`--verify-takeover` 第一轮接管 `198.51.100.0/24`、`2001:db8:6::/120`，第二轮接管双栈默认流量。两轮都排除 `198.51.100.3/32`、`2001:db8:6::3/128`，向 `198.51.100.2` 和 `2001:db8:6::2` 发送测试包，重复上述 UDP、TCP 和 ICMP 验证。程序还核对绕行地址及另一半地址空间的 `100.64.0.9`、`fd00:6::9` 的选路，不向这些地址发包。第一轮显式恢复，第二轮停止会话。网卡释放前检查测试地址已消失、探测目的的源地址选择与接管前一致。测试环境应避免已有 VPN 或其他更具体的路由覆盖探测地址。
 
 [原生接口](src/TunPilot.Network/Windows/WintunNative.cs) 只从程序目录加载与进程架构匹配的 `wintun.dll`。其他架构请使用压缩包内对应的 DLL。验证程序不修改默认路由、系统代理、DNS 或防火墙。若需移除首次安装的驱动包或异常退出后有设备残留，可恢复测试前的虚拟机检查点。
 
@@ -208,7 +248,7 @@ foreach (var id in new[] { child, standalone })
 | [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属查询与分流决策，管理监视器生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、IP 包收发与解析、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
+| [TunPilot.Network](src/TunPilot.Network/) | Wintun 网卡和会话管理、双栈地址与路由、接管与恢复、IP 包收发与解析、进程树、Windows 快照与 ETW 事件、TCP/UDP 归属解析及缓存 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | DNS 解析、缓存和域名关联 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | 代理上游连接和出站转发 |

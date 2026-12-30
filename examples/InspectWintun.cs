@@ -12,9 +12,11 @@ using System.Security.Principal;
 using TunPilot.Network;
 
 bool verifyPackets = args is ["--verify-packets"];
-if (!verifyPackets && args is not ["--verify"])
+bool verifyTakeover = args is ["--verify-takeover"];
+if (!verifyPackets && !verifyTakeover && args is not ["--verify"])
 {
-    Console.Error.WriteLine("仅在测试虚拟机中以管理员身份运行 InspectWintun.exe --verify 或 --verify-packets。首次创建网卡会安装驱动。");
+    Console.Error.WriteLine("仅在测试虚拟机中以管理员身份运行 InspectWintun.exe --verify、--verify-packets 或 --verify-takeover。");
+    Console.Error.WriteLine("首次创建网卡会安装驱动。--verify-takeover 会短暂接管双栈默认流量并中断其他连接。");
     return 2;
 }
 
@@ -49,9 +51,11 @@ try
             WaitForInterface(network => network?.OperationalStatus == OperationalStatus.Up, "重启会话");
             Console.WriteLine($"[{round}] Windows 确认会话启停和重启成功。");
 
-            if (verifyPackets)
+            if (verifyTakeover)
+                VerifyTakeover(owner, defaults: round == 2);
+            else if (verifyPackets)
             {
-                ConfigureTestAddresses();
+                owner.ConfigureNetwork(TestConfiguration());
                 VerifyTraffic(owner, IPAddress.Parse("192.0.2.1"), IPAddress.Parse("192.0.2.2"));
                 VerifyTraffic(owner, IPAddress.Parse("2001:db8:5::1"), IPAddress.Parse("2001:db8:5::2"));
                 VerifyCancellation(owner);
@@ -90,50 +94,89 @@ void WaitForInterface(Func<NetworkInterface?, bool> matches, string operation)
     throw new TimeoutException($"Windows 未在 10 秒内确认网卡状态变更（{operation}）。");
 }
 
-void ConfigureTestAddresses()
+static TunNetworkConfiguration TestConfiguration(IPNetwork[]? routes = null, IPNetwork[]? bypass = null) => new()
 {
-    // 只在临时网卡上配置两个文档网段，随创建句柄释放。确认到两个测试地址都走该网卡。
-    string script = $$"""
-        $ErrorActionPreference = 'Stop'
-        $index = (Get-NetAdapter -Name '{{name}}').ifIndex
-        New-NetIPAddress -InterfaceIndex $index -IPAddress 192.0.2.1 -PrefixLength 30 -PolicyStore ActiveStore | Out-Null
-        New-NetIPAddress -InterfaceIndex $index -IPAddress 2001:db8:5::1 -PrefixLength 126 -PolicyStore ActiveStore | Out-Null
-        for ($i = 0; $i -lt 50; $i++) {
-            $addresses = Get-NetIPAddress -InterfaceIndex $index | Where-Object AddressState -eq Preferred
-            if ('192.0.2.1' -in $addresses.IPAddress -and '2001:db8:5::1' -in $addresses.IPAddress) { break }
-            Start-Sleep -Milliseconds 200
-        }
-        if ($i -eq 50) { throw 'Test addresses did not become preferred' }
-        foreach ($peer in '192.0.2.2','2001:db8:5::2') {
-            $route = Find-NetRoute -RemoteIPAddress $peer
-            if (!$route -or ($route | Where-Object InterfaceIndex -ne $index)) { throw 'Unexpected test route' }
-        }
-        """;
-    var start = new ProcessStartInfo(Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+    Addresses = [new(IPAddress.Parse("192.0.2.1"), 30), new(IPAddress.Parse("2001:db8:5::1"), 126)],
+    Routes = routes ?? [],
+    ExcludedRoutes = bypass ?? [],
+    RouteMetric = 7
+};
+
+static void VerifyTakeover(WintunAdapter owner, bool defaults)
+{
+    var configuration = TestConfiguration(defaults
+        ? [IPNetwork.Parse("0.0.0.0/0"), IPNetwork.Parse("::/0")]
+        : [IPNetwork.Parse("198.51.100.0/24"), IPNetwork.Parse("2001:db8:6::/120")],
+        [IPNetwork.Parse("198.51.100.3/32"), IPNetwork.Parse("2001:db8:6::3/128")]);
+    IPAddress[] peers = [IPAddress.Parse("198.51.100.2"), IPAddress.Parse("2001:db8:6::2")];
+    IPAddress[] outside = [IPAddress.Parse("100.64.0.9"), IPAddress.Parse("fd00:6::9")];
+    var bypass = configuration.ExcludedRoutes.Select(prefix => prefix.BaseAddress).ToArray();
+    var before = peers.Concat(outside).Concat(bypass).ToDictionary(ip => ip, SourceFor);
+
+    owner.ConfigureNetwork(configuration);
+    try
     {
-        UseShellExecute = false,
-        ArgumentList = { "-NoProfile", "-NonInteractive", "-Command", script }
-    };
-    using var process = Process.Start(start)!;
-    if (!process.WaitForExit(30000))
-    {
-        process.Kill();
-        throw new TimeoutException("配置测试网卡超时。");
+        for (int i = 0; i < peers.Length; i++)
+        {
+            var local = configuration.Addresses[i].Address;
+            CheckSource(bypass[i], before[bypass[i]]);
+            CheckSource(outside[i], defaults ? local : before[outside[i]]);
+            VerifyTraffic(owner, local, peers[i]);
+        }
+        Console.WriteLine($"{(defaults ? "双栈默认流量" : "指定双栈网段")}接管成功，绕行地址保持原选路。");
     }
-    if (process.ExitCode != 0)
-        throw new InvalidOperationException("配置测试网卡或核对路由失败。");
+    finally
+    {
+        if (defaults)
+            owner.StopSession();
+        else
+            owner.RestoreNetwork();
+    }
+
+    if (owner.HasNetworkChanges || owner.IsSessionActive == defaults)
+        throw new InvalidOperationException("恢复后会话或网络配置状态不符。");
+    foreach (var (peer, source) in before)
+        CheckSource(peer, source);
+    var addresses = NetworkInterface.GetAllNetworkInterfaces().Single(n => n.Name == owner.Name)
+        .GetIPProperties().UnicastAddresses;
+    if (configuration.Addresses.Any(local => addresses.Any(item => item.Address.Equals(local.Address))))
+        throw new InvalidOperationException("恢复后仍有测试地址。");
+    Console.WriteLine($"{(defaults ? "停止会话" : "显式恢复")}后测试地址已移除，选路与接管前一致。");
+}
+
+// 用未绑定的 UDP 套接字查询 Windows 选择的源地址，不向绕行或网段外的地址发包。
+static IPAddress? SourceFor(IPAddress peer)
+{
+    using var udp = new Socket(peer.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
+    try
+    {
+        udp.Connect(peer, 45678);
+        return ((IPEndPoint)udp.LocalEndPoint!).Address;
+    }
+    catch (SocketException error) when (error.SocketErrorCode is SocketError.NetworkUnreachable
+        or SocketError.HostUnreachable or SocketError.AddressNotAvailable)
+    {
+        return null;
+    }
+}
+
+static void CheckSource(IPAddress peer, IPAddress? expected)
+{
+    if (!Equals(SourceFor(peer), expected))
+        throw new InvalidOperationException($"到 {peer} 的选路与预期不符。");
 }
 
 static void VerifyTraffic(WintunAdapter adapter, IPAddress localAddress, IPAddress peerAddress)
 {
     var peer = new IPEndPoint(peerAddress, 45678);
     using var udp = new Socket(localAddress.AddressFamily, SocketType.Dgram, ProtocolType.Udp);
-    udp.Bind(new IPEndPoint(localAddress, 0));
     udp.Connect(peer);
+    if (!((IPEndPoint)udp.LocalEndPoint!).Address.Equals(localAddress))
+        throw new InvalidOperationException($"到 {peerAddress} 的 UDP 流量未选择临时网卡。");
     byte[] challenge = Guid.NewGuid().ToByteArray();
     udp.Send(challenge);
     using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-    var packet = ReadOutbound(adapter, udp, peer, timeout.Token);
+    var packet = ReadOutbound(adapter, udp, localAddress, peer, timeout.Token);
     if (!packet.Payload.SequenceEqual(challenge))
         throw new InvalidDataException("UDP 负载与预期不符。");
 
@@ -151,12 +194,11 @@ static void VerifyTraffic(WintunAdapter adapter, IPAddress localAddress, IPAddre
     Console.WriteLine($"IPv{packet.Version} UDP 五元组、载荷和套接字回包验证通过。");
 
     using var tcp = new Socket(localAddress.AddressFamily, SocketType.Stream, ProtocolType.Tcp);
-    tcp.Bind(new IPEndPoint(localAddress, 0));
     using var connectTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
     var connecting = tcp.ConnectAsync(peer, connectTimeout.Token).AsTask();
     try
     {
-        var syn = ReadOutbound(adapter, tcp, peer, connectTimeout.Token);
+        var syn = ReadOutbound(adapter, tcp, localAddress, peer, connectTimeout.Token);
         if ((syn.Bytes[syn.HeaderLength + 13] & 0x12) != 0x02)
             throw new InvalidDataException("未捕获预期的 TCP SYN。");
         Console.WriteLine($"IPv{syn.Version} TCP SYN 和五元组验证通过。");
@@ -216,10 +258,12 @@ static void VerifyPing(WintunAdapter adapter, IPAddress local, IPAddress peer)
     Console.WriteLine($"{(v4 ? "ICMP" : "ICMPv6")} Echo 请求和 Ping 回包验证通过。");
 }
 
-static IpPacket ReadOutbound(WintunAdapter adapter, Socket socket, IPEndPoint peer, CancellationToken token)
+static IpPacket ReadOutbound(WintunAdapter adapter, Socket socket, IPAddress localAddress, IPEndPoint peer,
+    CancellationToken token)
 {
+    // TCP 握手完成前 LocalEndPoint 可能仍为通配地址。取实际分配的端口，按预期网卡地址核对包头。
     var local = (IPEndPoint)socket.LocalEndPoint!;
-    var expected = new ConnectionKey(socket.ProtocolType, local.Address, local.Port,
+    var expected = new ConnectionKey(socket.ProtocolType, localAddress, local.Port,
         peer.Address, peer.Port, DateTimeOffset.UtcNow);
     while (true)
     {
