@@ -2,7 +2,7 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.8 支持从经过 Wintun 的 DNS 查询和应答关联域名，按进程、域名和目标地址分流 IPv4、IPv6 单播 TCP 连接和 UDP 数据报。** 白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
+**v0.9 支持从 TCP 连接的 TLS SNI 和明文 HTTP Host 提取域名。** 即使 DNS 查询没经过 Wintun，或多个域名共用一个 IP，仍可按本次连接的域名分流。IPv4、IPv6 单播 TCP 和 UDP 继续支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
 桌面端和服务端仍为类库。服务端调用方显式启动和停止转发。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 库不修改系统代理、DNS 或防火墙。
 
@@ -50,25 +50,45 @@ static async Task ForwardAsync(string rulesFile, CancellationToken stop)
 | 出口 | TCP | UDP |
 | --- | --- | --- |
 | `DIRECT` | 连接原目标 IP 和端口 | 使用仅接收原目标回包的已连接套接字 |
-| SOCKS5 | 完成 `CONNECT` 后再向本机确认握手 | 每个五元组建立一个 `UDP ASSOCIATE`，保持控制连接并核对中继和原目标 |
+| SOCKS5 | 对原目标 IP 和端口发起 `CONNECT`，成功后转发数据 | 每个五元组建立一个 `UDP ASSOCIATE`，保持控制连接并核对中继和原目标 |
 | `REJECT` | 回复 RST | 丢弃数据报 |
 
-- [转发器](src/TunPilot.Network/Forwarding/TunForwarder.cs) 按协议、两端地址和端口识别连接，首次观测时查询归属和域名关联并分流。已有连接保留原出口，规则重载影响后续新连接。Windows 服务端每次复用 UDP 直连发送前都会重新查询绑定。发现重新绑定或归属不再唯一时，关闭原关联并按当前数据报重新分流。
+- [转发器](src/TunPilot.Network/Forwarding/TunForwarder.cs) 按协议、两端地址和端口识别连接，首次观测时查询归属和 DNS 关联，按需等待 TCP 应用数据再选择出口。已有连接保留原出口，规则重载影响后续新连接。Windows 服务端每次复用 UDP 直连发送前都会重新查询绑定。发现重新绑定或归属不再唯一时，关闭原关联并按当前数据报重新分流。
 - [出口连接器](src/TunPilot.Proxy/OutboundConnector.cs) 仅支持无认证 SOCKS5。代理连接、握手或中继失败时不会改走直连。代理域名在接管期间使用启动时的解析结果。中继应返回与控制连接同族的 IP、通配地址或已预解析的同族主机名。新增代理域名或地址变更时，停止后重新启动转发。
 - [Windows 出口选路](src/TunPilot.Network/Windows/WindowsSocketRouting.cs) 为直连、代理控制连接和 UDP 中继分别绑定源地址和非本隧道的发送接口。系统首选本隧道时，从其他可用接口按最长前缀和路由、接口的合计跃点数选择。无路径则连接失败，无需为每个直连目标修改路由。`ExcludedRoutes` 仍可用于让整台机器的指定目的流量绕过接管。
 - `ForwardingOptions` 默认允许同时 1024 条连接，每条最多排队 64 个包。建立超时 10 秒，TCP 空闲 10 分钟，UDP 空闲 60 秒。可从 `session.Forwarder` 查看 `ActiveConnections`、`DirectConnections`、`ProxiedConnections`、`RejectedConnections`、`FailedConnections`、`DroppedPackets` 和 `LastError`。单条连接失败不停止其他连接。
 - [本机 TCP 处理](src/TunPilot.Network/Forwarding/TcpFlow.cs) 支持分段、累计确认、重传和双向半关闭。单段数据最多 1200 字节，未协商窗口缩放或 SACK，乱序数据依靠发送方重传。[回包](src/TunPilot.Network/Forwarding/TransportPacket.cs) 重新计算校验和。转发器不处理实际 IP 分片、SOCKS5 UDP 分片、组播、网卡子网广播、IPv6 链路本地地址和 ICMP。超过 Wintun 单包上限的返回数据报会被丢弃。
 
+## TLS SNI、HTTP Host 与域名分流
+
+`WindowsForwardingSession` 默认启用嗅探，沿用现有的 `DOMAIN` 和 `DOMAIN-SUFFIX`。如果同一 IP 上的两个站点需要不同出口，把域名规则排在会命中该地址的 `IP-CIDR` 之前。白名单始终优先。
+
+1. [RoutingEngine.Plan](src/TunPilot.Routing/RoutingEngine.cs) 固定本次连接的进程、规则和 DNS 推断。命中白名单、在首条域名规则前已匹配其他规则、没有域名规则、UDP 或目标端口为 53 时直接分流。此时 TCP 仍在出口连接成功后才确认本机握手，拒绝时直接复位 SYN。
+2. 其余 TCP 连接先完成本机握手，再检查客户端发出的连续字节，适用于非标准端口。**此时应用的 TCP 连接成功只表示本机握手完成。** [嗅探器](src/TunPilot.Network/Forwarding/TcpDomainSniffer.cs) 重组跨 TCP 分段及多个 TLS 记录的首条 ClientHello，读取唯一的 SNI。明文 HTTP/1.0 和 HTTP/1.1 则等到首个请求头结束，读取唯一的 Host，去除可选端口。两者都按域名规则规范化名称。
+3. 有效名称替代本次连接的 DNS 推断，使用同一份规则从头匹配。即使没有域名规则命中新名称，也不会再试旧名称。没有可用名称时保留原判断，包括唯一的 DNS 关联。嗅探结果不写入共享缓存，不触发解析，不改变目标 IP 和端口。出口确定后，已缓存的字节按序只写一次。命中 `REJECT` 时复位本机连接，不打开出口。建连失败也会复位。
+
+通过 `WindowsForwardingSession.StartAsync` 的 `options` 参数传入 `ForwardingOptions` 可调整行为。
+
+| 属性 | 默认值 | 用途 |
+| --- | --- | --- |
+| `EnableDomainSniffing` | `true` | 设为 `false` 恢复仅按进程、DNS 关联和目标信息分流 |
+| `SniffTimeout` | 1 秒 | 从收到本机握手确认起计时，分段到达不会续期。服务端先发数据的协议可能等待这段时间 |
+| `MaxSniffBytes` | 16384 | 每条连接最多检查的字节数，可设为 1 到 65536。超出部分仍随原数据转发到选定出口 |
+
+超时、达到上限仍不完整、格式无效、名称重复、IP 字面量和无法识别的协议均回退。可查看 `session.Forwarder` 的 `TlsSniConnections`、`HttpHostConnections` 和 `SniffFallbacks`。这些计数包含嗅探后拒绝的连接，跳过嗅探的连接不计入。自行组装 `TunForwarder` 时，返回 `OutboundPlan` 并提供 `ByDomain` 才会启用嗅探。原有返回 `Outbound` 的回调仍直接使用指定出口。
+
+**名称由客户端提供，不能证明服务器身份。** 程序不解密 TLS，ECH 只能看到可能存在的外层名称。HTTPS 内的 Host、HTTP/2 头、QUIC 和同一连接的后续请求不会触发重新分流。对必须限制的目标应同时考虑 IP、进程及规则顺序。
+
 ## DNS 解析、关联与域名分流
 
-要让应用的新连接命中 `DOMAIN` 或 `DOMAIN-SUFFIX`，应让该应用的 DNS 查询和访问目标的连接都经过本次接管。上例的 `198.51.100.53` 是文档示例地址，请替换为可达的 DNS 服务器并确保它落在接管路由内。指定 `trustedDnsServers` 只限制从哪些服务器学习域名，**不会设置系统 DNS，也不会向这些地址重定向流量**。省略或传 `null` 时观察所有经过隧道的 TCP、UDP 53 端口，传 `[]` 关闭自动关联。建议明确指定可信服务器。
+要使用 DNS 关联，应让应用的 DNS 查询和访问目标的连接都经过本次接管。上例的 `198.51.100.53` 是文档示例地址，请替换为可达的 DNS 服务器并确保它落在接管路由内。指定 `trustedDnsServers` 只限制从哪些服务器学习域名，**不会设置系统 DNS，也不会向这些地址重定向流量**。省略或传 `null` 时观察所有经过隧道的 TCP、UDP 53 端口，传 `[]` 关闭自动关联，仍可嗅探 TCP。建议明确指定可信服务器。
 
 1. DNS 查询本身按进程、目标 IP、端口和协议分流。每条出口连接独立[跟踪问答](src/TunPilot.Dns/DnsFlowObserver.cs)，在写回本机前校验事务 ID、问题名、类型和类别。每条连接最多跟踪 64 个在途问题，有效期 10 秒。TCP 按消息长度重组，支持分段、合并和乱序返回的完整消息。
 2. [解析器](src/TunPilot.Dns/DnsMessage.cs) 接受单问题 IN A、AAAA 查询，识别名称压缩和 CNAME 链。只使用成功且未截断的 Answer 中与原问题相关的地址。别名链和同组地址取最短 TTL，TTL 为零不建立关联。解析失败或不支持的消息照常转发。
 3. [会话缓存](src/TunPilot.Dns/DnsAssociationCache.cs) 按目标 IP 保存原查询名，最多 4096 个地址，满时先淘汰最久未更新的地址。每个地址最多保留 8 个名称，超过后在已知关联到期前停止推断。用 `session.Dns.Lookup(ip)` 查看当前唯一有效的名称。未命中、已过期或同一 IP 有多个有效名称时返回 `null`，继续匹配进程、IP、端口、协议及兜底规则。
 4. 新连接仍然优先匹配直连白名单，其余规则按配置顺序匹配。域名与 IP 同时参加判断，出口保持连接原目标 IP 和端口。普通规则不能授予直连。重载规则保留当前会话的关联，重新启动会话时使用空缓存。
 
-缓存由同一会话的进程共享，能关联由系统解析服务代发的查询。共享地址、直接访问 IP 和未观测到的查询都可能使推断不准确。已有系统缓存、绕行 DNS、应用自带的 DoH 或 DoT 不会产生可见的明文问答。程序不读取 TLS SNI 或 HTTP Host。对必须限制的目标应同时考虑 IP 或兜底规则。
+缓存由同一会话的进程共享，能关联由系统解析服务代发的查询。共享地址、直接访问 IP 和未观测到的查询都可能使推断不准确。已有系统缓存、绕行 DNS、应用自带的 DoH 或 DoT 不会产生可见的明文问答。
 
 ### 主动查询
 
@@ -224,7 +244,7 @@ if ($LASTEXITCODE) { throw 'Public forwarding verification failed' }
 
 ### 在虚拟机中验证 v0.8 公网域名分流
 
-沿用上一节发布的程序和 SOCKS5 上游。仅在管理员测试虚拟机内执行，还需确保 `198.51.100.0/24` 可用，能访问 `1.0.0.1:443`。测试期间避免其他程序访问测试 IP。无需更改系统 DNS。
+沿用上一节发布的程序和 SOCKS5 上游。仅在管理员测试虚拟机内执行，还需确保 `198.51.100.0/24` 可用，能访问 `1.0.0.1:443`。此模式显式关闭 TCP 嗅探，单独验证 DNS 关联。测试期间避免其他程序访问测试 IP。无需更改系统 DNS。
 
 ```powershell
 & "$app/InspectPublicForwarding.exe" --verify-domains $proxyIp $proxyPort
@@ -235,6 +255,21 @@ if ($LASTEXITCODE) { throw 'Public DNS routing verification failed' }
 2. 开启验证进程白名单。通过 UDP 53 查询 `one.one.one.one` 的 A 和 AAAA，通过 TCP 53 查询 `stun.cloudflare.com` 的 A。第二张临时网卡将这三次查询交给机内回环转发端，原始 DNS 消息通过验证证书的 HTTPS 发送到 `cloudflare-dns.com` 的 `1.0.0.1`。查询客户端与会话不共享缓存。程序核对公网答案包含目标地址，且接管会话已关联全部返回地址。
 3. 白名单开启时 HTTPS 和 STUN 都直连。关闭白名单后，仅 `DOMAIN` 和 `DOMAIN-SUFFIX` 能让两个目标进入 SOCKS5。随后将两条域名规则改为拒绝，并将本进程的后续规则设为代理，验证 TCP 和 UDP 均被拒绝。
 4. 预期 `DIRECT=5`（3 次 DNS 与 2 条业务连接）、`SOCKS5=2`、`failed=0`。TCP SYN 可能重试，拒绝计数可多于四次。停止后两张临时网卡应消失，原路径的 HTTPS 和 STUN 再次通过。AAAA 查询只验证 IPv6 地址解析和关联，公网应用连接使用 IPv4。
+
+### 在虚拟机中验证 v0.9 公网 SNI 和 Host 分流
+
+仅在已建立检查点的测试虚拟机管理员终端执行。按前文发布 [InspectPublicForwarding](examples/InspectPublicForwarding.cs)，准备支持无认证 `CONNECT` 的 SOCKS5 上游。确保 `192.0.2.0/30` 可用，测试期间避免其他程序访问 `1.1.1.1`。可以独立运行此模式。
+
+```powershell
+$app = 'artifacts/InspectPublicForwarding'
+& "$app/InspectPublicForwarding.exe" --verify-sniffing $proxyIp $proxyPort
+if ($LASTEXITCODE) { throw 'Public SNI and Host routing verification failed' }
+```
+
+1. 接管前固定连接 `1.1.1.1`。443 端口以 `cloudflare-dns.com` 为服务器名，校验证书、HTTP 200 和公网 DNS 答案。80 端口请求 `http://one.one.one.one/cdn-cgi/trace`，核对 301 指向同一主机和路径的 HTTPS URL，不跟随重定向。
+2. 仅添加 `1.1.1.1/32` 主机路由，关闭 DNS 自动关联。白名单优先于两条拒绝规则，两条连接均直连。关闭白名单并重载后，只有 SNI 命中 `DOMAIN`、Host 命中 `DOMAIN-SUFFIX` 才能走 SOCKS5。每次核对应用源地址、响应、嗅探计数、出口及空缓存。
+3. 改用 IP 字面量 Host，验证回退到 `IP-CIDR` 拒绝。随后重载为域名拒绝、IP 走代理，验证两种请求均收到 TCP 复位，没有新出口。单次请求各建立一条连接时应为 `DIRECT=2 SOCKS5=2 REJECT=3 SNI=2 Host=2 fallback=1 failed=0`。
+4. 停止后原路径的 HTTPS 和 HTTP 再次通过。异常退出时核对临时网卡及主机路由已消失，必要时恢复检查点。此项使用 IPv4 公网，不加入默认测试。
 
 ### 网卡、收发与接管验证说明
 
@@ -379,7 +414,7 @@ foreach (var id in new[] { child, standalone })
 | [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属、分流与出口，管理转发会话生命周期 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
-| [TunPilot.Network](src/TunPilot.Network/) | Wintun、双栈地址与路由、接管与恢复、IP 包收发、TCP/UDP 转发、出口接口选择、Windows 进程监视和连接归属 |
+| [TunPilot.Network](src/TunPilot.Network/) | Wintun、双栈地址与路由、接管与恢复、IP 包收发、TCP/UDP 转发、TLS SNI 和 HTTP Host 嗅探、出口接口选择、Windows 进程监视和连接归属 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | 接管前解析代理域名，主动查询 DNS，跟踪问答并按 TTL 关联域名与地址 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | DIRECT 和无认证 SOCKS5 的 TCP 连接及 UDP 关联 |

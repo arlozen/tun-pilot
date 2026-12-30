@@ -17,15 +17,16 @@ using TunPilot.Routing;
 using TunPilot.Service;
 
 using var identity = WindowsIdentity.GetCurrent();
-if (args is not ["--verify-public" or "--verify-domains", var host, var portText] ||
+if (args is not ["--verify-public" or "--verify-domains" or "--verify-sniffing", var host, var portText] ||
     !IPAddress.TryParse(host, out var proxy) || !ushort.TryParse(portText, out var port) || port == 0 ||
     !new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator))
 {
-    Console.Error.WriteLine("仅在测试虚拟机管理员终端运行 InspectPublicForwarding.exe --verify-public 或 --verify-domains，后接 SOCKS5 IP 和端口。");
+    Console.Error.WriteLine("仅在测试虚拟机管理员终端运行 InspectPublicForwarding.exe --verify-public、--verify-domains 或 --verify-sniffing，后接 SOCKS5 IP 和端口。");
     return 2;
 }
 
 bool domains = args[0] == "--verify-domains";
+bool sniffing = args[0] == "--verify-sniffing";
 var dnsServer = new IPEndPoint(IPAddress.Parse("198.51.100.53"), 53);
 var https = new IPEndPoint(IPAddress.Parse("1.1.1.1"), 443);
 var stun = new IPEndPoint(IPAddress.Parse("162.159.207.0"), 3478);
@@ -34,6 +35,11 @@ string stage = "接管前";
 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(100));
 try
 {
+    if (sniffing)
+    {
+        await VerifySniffingAsync();
+        return 0;
+    }
     var original = await CheckAsync(null, null, false);
     if (domains)
         await VerifyDomainsAsync();
@@ -47,6 +53,89 @@ catch (Exception error)
 {
     Console.Error.WriteLine($"{stage}，{error.GetType().Name}，{error.Message}");
     return 1;
+}
+
+async Task VerifySniffingAsync()
+{
+    var originalTls = await WebAsync(true, timeout.Token);
+    var originalHttp = await WebAsync(false, timeout.Token);
+    Console.WriteLine("接管前 HTTPS 证书、DNS 答案和明文 HTTP 重定向通过。");
+    stage = "启动嗅探接管";
+    using (var adapter = WintunAdapter.Create($"TunPilot-Verify-Sniff-{Guid.NewGuid():N}"))
+    {
+        adapter.StartSession();
+        var config = new TunNetworkConfiguration { Addresses = [new(local, 30)], Routes = [new(https.Address, 32)] };
+        var engine = RoutingEngine.FromJson(Rules(true, rejectDomains: true));
+        var session = await WindowsForwardingSession.StartAsync(adapter, config, engine,
+            cancellationToken: timeout.Token, trustedDnsServers: []);
+        var forwarder = session.Forwarder;
+        await using (session)
+        {
+            try
+            {
+                await CheckPairAsync(direct: true);
+                engine.ReloadJson(Rules(false));
+                await CheckPairAsync(direct: false);
+                await CheckDeniedAsync(tls: false, literalHost: true);
+                engine.ReloadJson(Rules(false, rejectDomains: true));
+                await CheckDeniedAsync(tls: true);
+                await CheckDeniedAsync(tls: false);
+            }
+            finally
+            {
+                Console.WriteLine($"DIRECT={forwarder.DirectConnections} SOCKS5={forwarder.ProxiedConnections} " +
+                    $"REJECT={forwarder.RejectedConnections} SNI={forwarder.TlsSniConnections} " +
+                    $"Host={forwarder.HttpHostConnections} fallback={forwarder.SniffFallbacks} " +
+                    $"failed={forwarder.FailedConnections} dropped={forwarder.DroppedPackets} {forwarder.LastError?.Message}");
+            }
+        }
+        stage = "停止嗅探接管";
+        Require(session.Completion.IsCompletedSuccessfully && !adapter.HasNetworkChanges &&
+            forwarder.ActiveConnections == 0 && forwarder.FailedConnections == 0, "存在异常连接或接管配置残留。");
+
+        async Task CheckPairAsync(bool direct)
+        {
+            foreach (bool tls in new[] { true, false })
+            {
+                stage = (direct ? "白名单 DIRECT " : "域名 SOCKS5 ") + (tls ? "TLS SNI" : "HTTP Host");
+                long opened = forwarder.DirectConnections, proxied = forwarder.ProxiedConnections;
+                Require((await WebAsync(tls, timeout.Token)).Equals(local), "未使用接管网卡。");
+                Require(forwarder.DirectConnections == opened + (direct ? 1 : 0) &&
+                    forwarder.ProxiedConnections == proxied + (direct ? 0 : 1) &&
+                    forwarder.RejectedConnections == 0 && forwarder.FailedConnections == 0, "出口计数不符。");
+                Require(forwarder.TlsSniConnections == (direct ? 0 : 1) &&
+                    forwarder.HttpHostConnections == (direct || tls ? 0 : 1) &&
+                    forwarder.SniffFallbacks == 0 && session.Dns.Lookup(https.Address) is null, "嗅探来源或缓存不符。");
+                Console.WriteLine($"{stage}，公网应答、源地址和出口计数通过。");
+            }
+        }
+
+        async Task CheckDeniedAsync(bool tls, bool literalHost = false)
+        {
+            stage = literalHost ? "IP 字面量回退" : tls ? "TLS SNI 拒绝" : "HTTP Host 拒绝";
+            long rejected = forwarder.RejectedConnections;
+            long sni = forwarder.TlsSniConnections, http = forwarder.HttpHostConnections;
+            long fallback = forwarder.SniffFallbacks;
+            try
+            {
+                await WebAsync(tls, timeout.Token, literalHost);
+                throw new InvalidDataException("拒绝规则仍收到公网应答。");
+            }
+            catch (HttpRequestException error) when (error.GetBaseException() is
+                SocketException { SocketErrorCode: SocketError.ConnectionReset }) { }
+            long count = forwarder.RejectedConnections - rejected;
+            Require(count > 0 && forwarder.DirectConnections == 2 && forwarder.ProxiedConnections == 2 &&
+                forwarder.FailedConnections == 0 && forwarder.TlsSniConnections == sni + (tls ? count : 0) &&
+                forwarder.HttpHostConnections == http + (!tls && !literalHost ? count : 0) &&
+                forwarder.SniffFallbacks == fallback + (literalHost ? count : 0) &&
+                session.Dns.Lookup(https.Address) is null, "拒绝来源或出口计数不符。");
+            Console.WriteLine($"{stage}，连接已复位，未打开出口。");
+        }
+    }
+    stage = "恢复后";
+    Require((await WebAsync(true, timeout.Token)).Equals(originalTls) &&
+        (await WebAsync(false, timeout.Token)).Equals(originalHttp), "原路径未恢复。");
+    Console.WriteLine("恢复后 HTTPS 和 HTTP 原路径及公网响应通过。");
 }
 
 async Task VerifySessionAsync(Func<DnsAssociationCache, Task>? resolve)
@@ -107,16 +196,16 @@ async Task VerifySessionAsync(Func<DnsAssociationCache, Task>? resolve)
 string Rules(bool direct, bool rejectDomains = false)
 {
     var rules = new List<object>();
-    if (domains)
+    if (domains || sniffing)
     {
         string outbound = rejectDomains ? "REJECT" : "LAB";
-        rules.Add(new { type = "DOMAIN", value = "one.one.one.one", outbound });
-        rules.Add(new { type = "DOMAIN-SUFFIX", value = "cloudflare.com", outbound });
+        rules.Add(new { type = "DOMAIN", value = sniffing ? "cloudflare-dns.com" : "one.one.one.one", outbound });
+        rules.Add(new { type = "DOMAIN-SUFFIX", value = sniffing ? "one.one.one" : "cloudflare.com", outbound });
     }
     // 对照组使用相反的进程或 IP 规则，缺少域名时不能误通过。
-    if (!domains || rejectDomains)
+    if (!sniffing && (!domains || rejectDomains))
         rules.Add(new { type = "PROCESS-PATH", value = Environment.ProcessPath, outbound = "LAB" });
-    rules.Add(new { type = "IP-CIDR", value = "0.0.0.0/0", outbound = "REJECT" });
+    rules.Add(new { type = "IP-CIDR", value = "0.0.0.0/0", outbound = sniffing && rejectDomains ? "LAB" : "REJECT" });
     rules.Add(new { type = "MATCH", outbound = "LAB" });
     return JsonSerializer.Serialize(new
     {
@@ -170,7 +259,7 @@ async Task<(IPAddress Tcp, IPAddress Udp)> CheckAsync((IPAddress Tcp, IPAddress 
     step.CancelAfter(TimeSpan.FromSeconds(23));
     var timer = Stopwatch.StartNew();
     Console.WriteLine($"{stage} TCP 开始");
-    IPAddress tcpSource = await HttpsAsync(step.Token);
+    IPAddress tcpSource = await WebAsync(true, step.Token);
     Require(expected is null || tcpSource.Equals(expected.Value.Tcp), "TCP 源地址不符。");
     CheckRoute(1);
     Console.WriteLine($"{stage} TCP TLS 证书、HTTP 200 和 DNS 答案通过，{timer.ElapsedMilliseconds} ms");
@@ -187,7 +276,7 @@ async Task<(IPAddress Tcp, IPAddress Udp)> CheckAsync((IPAddress Tcp, IPAddress 
     return (tcpSource, udpSource);
 }
 
-async Task<IPAddress> HttpsAsync(CancellationToken token)
+async Task<IPAddress> WebAsync(bool tls, CancellationToken token, bool literalHost = false)
 {
     // 直接连接指定 IP，保留域名用于 SNI 和证书校验。每轮新建连接，禁用系统代理和重定向。
     using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
@@ -197,11 +286,20 @@ async Task<IPAddress> HttpsAsync(CancellationToken token)
         AllowAutoRedirect = false,
         ConnectCallback = async (_, ct) =>
         {
-            await socket.ConnectAsync(https, ct);
+            await socket.ConnectAsync(tls ? https : new IPEndPoint(https.Address, 80), ct);
             return new NetworkStream(socket);
         }
     };
     using var client = new HttpClient(handler) { MaxResponseContentBufferSize = 65536 };
+    if (!tls)
+    {
+        if (literalHost)
+            client.DefaultRequestHeaders.Host = https.Address.ToString();
+        using var redirect = await client.GetAsync("http://one.one.one.one/cdn-cgi/trace", token);
+        Require(redirect.StatusCode == HttpStatusCode.MovedPermanently &&
+            redirect.Headers.Location == new Uri("https://one.one.one.one/cdn-cgi/trace"), "HTTP 重定向目标不符。");
+        return ((IPEndPoint)socket.LocalEndPoint!).Address;
+    }
     client.DefaultRequestHeaders.Accept.ParseAdd("application/dns-json");
     string name = domains ? "one.one.one.one" : "cloudflare-dns.com";
     using var response = await client.GetAsync($"https://{name}/dns-query?name=stun.cloudflare.com&type=A", token);
