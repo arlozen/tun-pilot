@@ -4,6 +4,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="TunPilot.Tests" />
     <ProjectReference Include="../TunPilot.Core/TunPilot.Core.csproj" />
   </ItemGroup>
 </Project>
