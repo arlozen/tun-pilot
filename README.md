@@ -181,6 +181,7 @@ static Task<IReadOnlyList<IPAddress>> QueryAsync(IOutboundConnector connector, O
 - `Open(name)` 只打开已有 Wintun 网卡。可以用 `Luid` 核对接口身份。释放打开句柄不移除网卡，创建句柄应存活到所有使用者退出。
 - `StartSession()` 默认环形缓冲区容量为 4 MiB，可指定 128 KiB 到 64 MiB 之间的 2 的幂字节数。同一句柄已有活动会话时重复启动会抛出异常。`StopSession()` 可重复调用，停止后可再次启动。
 - `Dispose()` 先恢复网络配置、结束会话，再关闭句柄。关闭创建句柄会移除网卡，保留驱动包。原生调用失败可通过 `Win32Exception.NativeErrorCode` 诊断。
+- 服务端使用 `DisposeAsync()` 释放自有网卡，最多等待 10 秒让接口从系统枚举消失。等待超时会报告故障，不接管或删除同名设备。
 
 ### 配置地址、接管与恢复
 

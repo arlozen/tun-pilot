@@ -32,7 +32,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
         }
         catch
         {
-            adapter.Dispose();
+            await adapter.DisposeAsync().ConfigureAwait(false);
             throw;
         }
     }
@@ -40,7 +40,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
     public async ValueTask DisposeAsync()
     {
         try { await session.DisposeAsync().ConfigureAwait(false); }
-        finally { adapter.Dispose(); }
+        finally { await adapter.DisposeAsync().ConfigureAwait(false); }
     }
 }
 

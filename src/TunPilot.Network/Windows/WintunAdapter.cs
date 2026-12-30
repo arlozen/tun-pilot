@@ -5,10 +5,11 @@ using System.Runtime.Versioning;
 namespace TunPilot.Network;
 
 /// <summary>管理一个 Wintun 网卡及会话。只有显式调用 ConfigureNetwork 才会应用网络配置。</summary>
-public sealed class WintunAdapter : IDisposable
+public sealed class WintunAdapter : IDisposable, IAsyncDisposable
 {
     private static readonly Lock Creation = new();
     private readonly AdapterHandle _adapter;
+    private readonly IWintunApi _api;
     private readonly TunNetworkChanges _network = new();
 
     public string Name { get; }
@@ -61,6 +62,7 @@ public sealed class WintunAdapter : IDisposable
         Name = name;
         IsOwner = create;
         api ??= WintunNative.Instance;
+        _api = api;
         _adapter = new AdapterHandle(api);
         try
         {
@@ -208,6 +210,23 @@ public sealed class WintunAdapter : IDisposable
         {
             try { RestoreNetwork(); }
             finally { _adapter.Dispose(); }
+        }
+    }
+
+    /// <summary>关闭自有网卡后，等到 Windows 释放接口名称，供同名会话立即重启。</summary>
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        if (!IsOwner)
+            return;
+
+        // 关闭创建句柄和系统枚举中移除接口不同步。不能删除或接管仍然同名的设备。
+        var started = Environment.TickCount64;
+        while (_api.IsNameInUse(Name))
+        {
+            if (Environment.TickCount64 - started >= 10000)
+                throw new TimeoutException("释放网卡后接口名称仍被占用。");
+            await Task.Delay(100).ConfigureAwait(false);
         }
     }
 

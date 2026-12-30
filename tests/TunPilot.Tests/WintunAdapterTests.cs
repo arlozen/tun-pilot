@@ -36,6 +36,18 @@ public sealed class WintunAdapterTests
     }
 
     [Fact]
+    public async Task AsyncDisposalWaitsForOwnerNameToDisappearAfterClose()
+    {
+        var api = new WintunStub();
+        var owner = new WintunAdapter("Test", true, api);
+        await using (var other = new WintunAdapter("Test", false, api)) { }
+        api.PendingRemovalChecks = 1;
+        await owner.DisposeAsync();
+        Assert.Equal(["check Test", "create Test", "luid 1", "open Test", "luid 2",
+            "close 2", "close 1", "check Test", "check Test"], api.Calls);
+    }
+
+    [Fact]
     public void ExistingInterfaceBlocksCreationWithoutAutomaticallyOpeningIt()
     {
         var api = new WintunStub { NameInUse = true };
@@ -305,6 +317,7 @@ public sealed class WintunAdapterTests
     {
         public List<string> Calls { get; } = [];
         public bool NameInUse { get; init; }
+        public int PendingRemovalChecks { get; set; }
         public Exception? AcquireError { get; init; }
         public Exception? LuidError { get; init; }
         public Exception? StartError { get; set; }
@@ -321,6 +334,11 @@ public sealed class WintunAdapterTests
         public bool IsNameInUse(string name)
         {
             Calls.Add($"check {name}");
+            if (PendingRemovalChecks > 0)
+            {
+                PendingRemovalChecks--;
+                return true;
+            }
             return NameInUse;
         }
 
