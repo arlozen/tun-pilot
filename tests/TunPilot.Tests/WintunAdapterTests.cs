@@ -47,6 +47,17 @@ public sealed class WintunAdapterTests
     }
 
     [Fact]
+    public async Task DisconnectedRecordDoesNotPreventSuccessfulShutdown()
+    {
+        var api = new WintunStub { Inactive = true };
+        var owner = new WintunAdapter("Test", true, api);
+        api.PendingRemovalChecks = 1000;
+        await owner.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(4));
+        Assert.True(api.PendingRemovalChecks > 0);
+        Assert.Single(api.Calls, item => item == "close 1");
+    }
+
+    [Fact]
     public async Task AsyncDisposalWaitsForOwnerNameToDisappearAfterClose()
     {
         var api = new WintunStub();
@@ -329,6 +340,8 @@ public sealed class WintunAdapterTests
         public List<string> Calls { get; } = [];
         public bool NameInUse { get; init; }
         public int PendingRemovalChecks { get; set; }
+        public bool Inactive { get; init; }
+        public bool IsInactiveTunnel(string name) => Inactive;
         public Exception? AcquireError { get; init; }
         public Exception? LuidError { get; init; }
         public Exception? StartError { get; set; }

@@ -8,6 +8,7 @@ namespace TunPilot.Network;
 internal interface IWintunApi
 {
     bool IsNameInUse(string name);
+    bool IsInactiveTunnel(string name);
     nint CreateAdapter(string name);
     nint OpenAdapter(string name);
     ulong GetAdapterLuid(nint adapter);
@@ -80,6 +81,14 @@ internal sealed class WintunNative : IWintunApi
 
     public bool IsNameInUse(string name) => NetworkInterface.GetAllNetworkInterfaces()
         .Any(network => string.Equals(network.Name, name, StringComparison.OrdinalIgnoreCase));
+
+    public bool IsInactiveTunnel(string name)
+    {
+        var prior = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(item =>
+            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+        return prior is not null && WintunAdapter.IsInactiveTunnel(prior.Description, prior.OperationalStatus,
+            prior.GetIPProperties().UnicastAddresses.Count);
+    }
 
     public nint CreateAdapter(string name) =>
         CheckHandle(_create(name, "TunPilot", 0), "WintunCreateAdapter");

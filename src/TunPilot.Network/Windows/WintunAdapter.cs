@@ -50,10 +50,7 @@ public sealed class WintunAdapter : IDisposable, IAsyncDisposable
     public static WintunAdapter CreateForSession(string name)
     {
         ValidateName(name);
-        var prior = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(item =>
-            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
-        if (prior is not null && IsInactiveTunnel(prior.Description, prior.OperationalStatus,
-            prior.GetIPProperties().UnicastAddresses.Count))
+        if (WintunNative.Instance.IsInactiveTunnel(name))
             name = $"TunPilot-{Guid.NewGuid():N}";
         return Create(name);
     }
@@ -231,7 +228,7 @@ public sealed class WintunAdapter : IDisposable, IAsyncDisposable
         }
     }
 
-    /// <summary>关闭自有网卡后，等到 Windows 释放接口名称，供同名会话立即重启。</summary>
+    /// <summary>关闭自有网卡后，等到接口消失或仅剩无地址的断开记录。</summary>
     public async ValueTask DisposeAsync()
     {
         Dispose();
@@ -242,8 +239,13 @@ public sealed class WintunAdapter : IDisposable, IAsyncDisposable
         var started = Environment.TickCount64;
         while (_api.IsNameInUse(Name))
         {
-            if (Environment.TickCount64 - started >= 10000)
-                throw new TimeoutException("释放网卡后接口名称仍被占用。");
+            // 有 TCP 连接使用过的接口可在设备移除后继续留在系统枚举中。
+            // 先给正常移除留出时间。残留记录与 CreateForSession 使用相同判定。
+            long elapsed = Environment.TickCount64 - started;
+            if (elapsed >= 500 && _api.IsInactiveTunnel(Name))
+                return;
+            if (elapsed >= 10000)
+                throw new TimeoutException("释放网卡后同名接口仍未断开。");
             await Task.Delay(100).ConfigureAwait(false);
         }
     }
