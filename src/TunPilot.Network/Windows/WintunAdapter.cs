@@ -104,7 +104,7 @@ public sealed class WintunAdapter : IDisposable
     {
         ArgumentNullException.ThrowIfNull(configuration);
         cancellationToken.ThrowIfCancellationRequested();
-        var addresses = configuration.CopyAddresses();
+        var snapshot = configuration.Snapshot();
         lock (_adapter)
         {
             EnsureSession();
@@ -112,7 +112,7 @@ public sealed class WintunAdapter : IDisposable
                 throw new InvalidOperationException("只能配置本句柄创建的临时网卡。");
             if (_network.HasChanges)
                 throw new InvalidOperationException("请先恢复当前网络配置。");
-            _network.Apply(Luid, network, addresses, cancellationToken);
+            _network.Apply(Luid, network, snapshot, cancellationToken);
         }
     }
 

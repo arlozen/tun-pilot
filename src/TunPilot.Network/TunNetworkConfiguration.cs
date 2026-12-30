@@ -21,7 +21,7 @@ public sealed record TunAddress(IPAddress Address, int PrefixLength)
 
         if (bytes.Length == 4)
         {
-            uint hostMask = uint.MaxValue >> PrefixLength;
+            uint hostMask = ~(uint.MaxValue << (32 - PrefixLength));
             uint host = BinaryPrimitives.ReadUInt32BigEndian(bytes) & hostMask;
             if (bytes[0] is 0 or >= 224 || bytes is [169, 254, ..] ||
                 PrefixLength < 31 && (host == 0 || host == hostMask))
@@ -40,9 +40,20 @@ public sealed class TunNetworkConfiguration
     /// <summary>至少指定一个地址，每个地址族最多一个。</summary>
     public required IReadOnlyList<TunAddress> Addresses { get; init; }
 
-    internal TunAddress[] CopyAddresses()
+    /// <summary>需要引入隧道的目的网段。/0 表示接管该地址族的默认流量。</summary>
+    public IReadOnlyList<IPNetwork> Routes { get; init; } = [];
+
+    /// <summary>从接管范围中排除的网段，可使用 /32 或 /128 排除代理上游。</summary>
+    public IReadOnlyList<IPNetwork> ExcludedRoutes { get; init; } = [];
+
+    /// <summary>新增路由的跃点数，不包含接口跃点数。</summary>
+    public ushort RouteMetric { get; init; } = 1;
+
+    internal TunNetworkConfiguration Snapshot()
     {
         ArgumentNullException.ThrowIfNull(Addresses);
+        ArgumentNullException.ThrowIfNull(Routes);
+        ArgumentNullException.ThrowIfNull(ExcludedRoutes);
         var addresses = new List<TunAddress>();
         foreach (var address in Addresses)
         {
@@ -55,6 +66,20 @@ public sealed class TunNetworkConfiguration
         }
         if (addresses.Count == 0)
             throw new ArgumentException("至少需要一个网卡地址。", nameof(Addresses));
-        return addresses.ToArray();
+        return new TunNetworkConfiguration
+        {
+            Addresses = addresses,
+            Routes = Routes.Select(CopyPrefix).ToArray(),
+            ExcludedRoutes = ExcludedRoutes.Select(CopyPrefix).ToArray(),
+            RouteMetric = RouteMetric
+        };
+    }
+
+    private static IPNetwork CopyPrefix(IPNetwork prefix)
+    {
+        IPAddress address = prefix.BaseAddress;
+        if (address.IsIPv4MappedToIPv6 || address.AddressFamily == AddressFamily.InterNetworkV6 && address.ScopeId != 0)
+            throw new ArgumentException("路由前缀不能带作用域或使用 IPv4 映射地址。", nameof(prefix));
+        return new IPNetwork(new IPAddress(address.GetAddressBytes()), prefix.PrefixLength);
     }
 }

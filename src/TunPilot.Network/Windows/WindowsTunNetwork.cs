@@ -10,6 +10,28 @@ namespace TunPilot.Network;
 internal sealed class WindowsTunNetwork : ITunNetwork
 {
     private const int ErrorNotFound = 1168;
+    private const int RouteProtocolNetMgmt = 3;
+
+    public IReadOnlySet<IPNetwork> ReadRoutes()
+    {
+        Check(GetIpForwardTable2(0, out var table), nameof(GetIpForwardTable2));
+        try
+        {
+            // MIB_IPFORWARD_TABLE2 在 NumEntries 后填充到首行的 8 字节边界。
+            int count = Marshal.ReadInt32(table);
+            var routes = new HashSet<IPNetwork>();
+            for (int i = 0; i < count; i++)
+            {
+                var row = Marshal.PtrToStructure<RouteRow>(table + 8 + checked(i * Marshal.SizeOf<RouteRow>()));
+                routes.Add(new IPNetwork(row.Destination.ToAddress(), row.PrefixLength));
+            }
+            return routes;
+        }
+        finally
+        {
+            FreeMibTable(table);
+        }
+    }
 
     public void CreateAddress(ulong luid, TunAddress address)
     {
@@ -38,6 +60,39 @@ internal sealed class WindowsTunNetwork : ITunNetwork
         Check(status, nameof(GetUnicastIpAddressEntry));
         if (row.OnLinkPrefixLength == address.PrefixLength && row.SkipAsSource == 0)
             CheckRemoval(DeleteUnicastIpAddressEntry(in row), nameof(DeleteUnicastIpAddressEntry));
+    }
+
+    public void CreateRoute(ulong luid, IPNetwork route, ushort metric)
+    {
+        var row = RouteKey(luid, route);
+        row.Metric = metric;
+        row.Protocol = RouteProtocolNetMgmt;
+        row.SitePrefixLength = 0;
+        row.Loopback = row.AutoconfigureAddress = row.Publish = row.Immortal = 0;
+        Check(CreateIpForwardEntry2(in row), nameof(CreateIpForwardEntry2));
+    }
+
+    public void DeleteRoute(ulong luid, IPNetwork route, ushort metric)
+    {
+        var row = RouteKey(luid, route);
+        int status = GetIpForwardEntry2(ref row);
+        if (status == ErrorNotFound)
+            return;
+        Check(status, nameof(GetIpForwardEntry2));
+        // 路由键包含 LUID、目的前缀和下一跳。保留外部已改写的路由。
+        if (row.Metric == metric && row.Protocol == RouteProtocolNetMgmt)
+            CheckRemoval(DeleteIpForwardEntry2(in row), nameof(DeleteIpForwardEntry2));
+    }
+
+    private static RouteRow RouteKey(ulong luid, IPNetwork route)
+    {
+        InitializeIpForwardEntry(out var row);
+        row.InterfaceLuid = luid;
+        row.Destination = SockaddrInet.From(route.BaseAddress);
+        row.PrefixLength = (byte)route.PrefixLength;
+        row.NextHop = SockaddrInet.From(route.BaseAddress.AddressFamily == AddressFamily.InterNetwork
+            ? IPAddress.Any : IPAddress.IPv6Any);
+        return row;
     }
 
     private static void CheckRemoval(int status, string operation)
@@ -95,6 +150,23 @@ internal sealed class WindowsTunNetwork : ITunNetwork
         [FieldOffset(64)] internal DuplicateAddressDetectionState DadState;
     }
 
+    // MIB_IPFORWARD_ROW2 的 DestinationPrefix 由 SOCKADDR_INET 和一字节前缀长度组成。
+    [StructLayout(LayoutKind.Explicit, Size = 104)]
+    internal struct RouteRow
+    {
+        [FieldOffset(0)] internal ulong InterfaceLuid;
+        [FieldOffset(12)] internal SockaddrInet Destination;
+        [FieldOffset(40)] internal byte PrefixLength;
+        [FieldOffset(44)] internal SockaddrInet NextHop;
+        [FieldOffset(72)] internal byte SitePrefixLength;
+        [FieldOffset(84)] internal uint Metric;
+        [FieldOffset(88)] internal int Protocol;
+        [FieldOffset(92)] internal byte Loopback;
+        [FieldOffset(93)] internal byte AutoconfigureAddress;
+        [FieldOffset(94)] internal byte Publish;
+        [FieldOffset(95)] internal byte Immortal;
+    }
+
     [DllImport("iphlpapi.dll")]
     private static extern void InitializeUnicastIpAddressEntry(out AddressRow row);
     [DllImport("iphlpapi.dll")]
@@ -103,4 +175,16 @@ internal sealed class WindowsTunNetwork : ITunNetwork
     private static extern int GetUnicastIpAddressEntry(ref AddressRow row);
     [DllImport("iphlpapi.dll")]
     private static extern int DeleteUnicastIpAddressEntry(in AddressRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int GetIpForwardTable2(ushort family, out nint table);
+    [DllImport("iphlpapi.dll")]
+    private static extern void FreeMibTable(nint table);
+    [DllImport("iphlpapi.dll")]
+    private static extern void InitializeIpForwardEntry(out RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int CreateIpForwardEntry2(in RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int GetIpForwardEntry2(ref RouteRow row);
+    [DllImport("iphlpapi.dll")]
+    private static extern int DeleteIpForwardEntry2(in RouteRow row);
 }

@@ -166,6 +166,71 @@ public sealed class TunNetworkTests
         Assert.Equal(["-2001:db8::1/126", "-192.0.2.1/30"], network.Calls.TakeLast(2));
     }
 
+    [Fact]
+    public void RouteFailureRollsBackEarlierRoutesThenAddresses()
+    {
+        using var owner = Start();
+        var network = new NetworkStub { RouteConflict = IPNetwork.Parse("128.0.0.0/1") };
+        var configuration = new TunNetworkConfiguration
+        {
+            Addresses = [V4, V6],
+            Routes = [IPNetwork.Parse("2001:db8:1::/64"), IPNetwork.Parse("0.0.0.0/0")],
+            RouteMetric = 17
+        };
+        Assert.Throws<Win32Exception>(() => owner.ConfigureNetwork(configuration, network));
+        Assert.False(owner.HasNetworkChanges);
+        Assert.Equal(["+192.0.2.1/30", "+2001:db8::1/126", "?192.0.2.1", "?2001:db8::1",
+            "+2001:db8:1::/64@17", "+0.0.0.0/1@17", "+128.0.0.0/1@17",
+            "-0.0.0.0/1@17", "-2001:db8:1::/64@17", "-2001:db8::1/126", "-192.0.2.1/30"], network.Calls);
+    }
+
+    [Fact]
+    public void CancellationOnLastRouteStillUndoesAllChanges()
+    {
+        using var owner = Start();
+        using var cancel = new CancellationTokenSource();
+        var network = new NetworkStub { OnRouteAdded = cancel.Cancel };
+        var configuration = new TunNetworkConfiguration
+        {
+            Addresses = [V6], Routes = [IPNetwork.Parse("2001:db8:42::/64")]
+        };
+        Assert.Throws<OperationCanceledException>(() => owner.ConfigureNetwork(configuration, network, cancel.Token));
+        Assert.False(owner.HasNetworkChanges);
+        Assert.Equal(["+2001:db8::1/126", "?2001:db8::1", "+2001:db8:42::/64@1",
+            "-2001:db8:42::/64@1", "-2001:db8::1/126"], network.Calls);
+    }
+
+    [Fact]
+    public void RestoreUsesOriginalPrefixesAfterCallerChangesCollections()
+    {
+        var routes = new[] { IPNetwork.Parse("198.51.100.0/24") };
+        var addresses = new[] { V4 };
+        var network = new NetworkStub();
+        using var owner = Start();
+        owner.ConfigureNetwork(new() { Addresses = addresses, Routes = routes }, network);
+        addresses[0] = V6;
+        routes[0] = IPNetwork.Parse("203.0.113.0/24");
+        owner.Dispose();
+        Assert.Equal(["-198.51.100.0/24@1", "-192.0.2.1/30"], network.Calls.TakeLast(2));
+    }
+
+    [Theory]
+    [InlineData("192.0.2.1/32")]
+    [InlineData("192.0.2.0/24")]
+    [InlineData("0.0.0.0/1")]
+    [InlineData("128.0.0.0/1")]
+    public void ConflictsAreDetectedBeforeAnyWrite(string conflict)
+    {
+        var network = new NetworkStub();
+        network.Existing.Add(IPNetwork.Parse(conflict));
+        using var owner = Start();
+        Assert.Throws<InvalidOperationException>(() => owner.ConfigureNetwork(new()
+        {
+            Addresses = [V4], Routes = [IPNetwork.Parse("0.0.0.0/0")]
+        }, network));
+        Assert.Empty(network.Calls);
+    }
+
     private static WintunAdapter Start(bool create = true)
     {
         var adapter = new WintunAdapter("Test", create, new WintunAdapterTests.WintunStub());
@@ -178,7 +243,27 @@ public sealed class TunNetworkTests
         public List<string> Calls { get; } = [];
         public TunAddress? Conflict { get; init; }
         public TunAddress? Locked { get; set; }
+        public HashSet<IPNetwork> Existing { get; } = [];
+        public IPNetwork? RouteConflict { get; init; }
+        public Action? OnRouteAdded { get; init; }
         public Func<DuplicateAddressDetectionState> Detect { get; init; } = () => DuplicateAddressDetectionState.Preferred;
+
+        public IReadOnlySet<IPNetwork> ReadRoutes() => Existing;
+
+        public void CreateRoute(ulong luid, IPNetwork route, ushort metric)
+        {
+            Assert.Equal(123ul, luid);
+            Calls.Add($"+{route}@{metric}");
+            if (route == RouteConflict)
+                throw new Win32Exception(5010);
+            OnRouteAdded?.Invoke();
+        }
+
+        public void DeleteRoute(ulong luid, IPNetwork route, ushort metric)
+        {
+            Assert.Equal(123ul, luid);
+            Calls.Add($"-{route}@{metric}");
+        }
 
         public void CreateAddress(ulong luid, TunAddress address)
         {

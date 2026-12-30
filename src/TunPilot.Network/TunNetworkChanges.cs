@@ -1,13 +1,17 @@
 using System.Diagnostics;
+using System.Net;
 using System.Net.NetworkInformation;
 
 namespace TunPilot.Network;
 
 internal interface ITunNetwork
 {
+    IReadOnlySet<IPNetwork> ReadRoutes();
     void CreateAddress(ulong luid, TunAddress address);
     DuplicateAddressDetectionState GetAddressState(ulong luid, TunAddress address);
     void DeleteAddress(ulong luid, TunAddress address);
+    void CreateRoute(ulong luid, IPNetwork route, ushort metric);
+    void DeleteRoute(ulong luid, IPNetwork route, ushort metric);
 }
 
 // 和会话共用网卡锁。每次原生创建成功后立即登记撤销操作，失败时只重试未清理的项。
@@ -17,8 +21,13 @@ internal sealed class TunNetworkChanges
 
     internal bool HasChanges => _undo.Count > 0;
 
-    internal void Apply(ulong luid, ITunNetwork network, TunAddress[] addresses, CancellationToken token)
+    internal void Apply(ulong luid, ITunNetwork network, TunNetworkConfiguration configuration, CancellationToken token)
     {
+        token.ThrowIfCancellationRequested();
+        var routes = TunRoutePlan.Build(configuration, network.ReadRoutes());
+        var addresses = configuration.Addresses;
+        ushort metric = configuration.RouteMetric;
+        _undo.EnsureCapacity(addresses.Count + routes.Count);
         try
         {
             foreach (var address in addresses)
@@ -44,6 +53,12 @@ internal sealed class TunNetworkChanges
                         throw new TimeoutException($"等待网卡地址 {address.Address} 就绪超时。");
                     token.WaitHandle.WaitOne(50);
                 }
+            }
+            foreach (var route in routes)
+            {
+                token.ThrowIfCancellationRequested();
+                network.CreateRoute(luid, route, metric);
+                _undo.Add(() => network.DeleteRoute(luid, route, metric));
             }
             token.ThrowIfCancellationRequested();
         }
