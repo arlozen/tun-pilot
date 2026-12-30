@@ -131,6 +131,28 @@ internal sealed class ForwardingController(
         finally { _gate.Release(); }
     }
 
+    // 与会话释放互斥，探测期间仍可读取内存状态。一次最多并行探测 32 个出口。
+    public async Task<string?> ProbeAsync(bool dns, CancellationToken token)
+    {
+        if (!await _gate.WaitAsync(0, token).ConfigureAwait(false))
+            return "Busy";
+        try
+        {
+            if (_disposed || _status is not { State: ForwardingState.Running, Configuration: { } config, Proxies: { } monitor })
+                return "NotRunning";
+            var server = dns ? config.Engine.Dns.Server : null;
+            if (dns && server is null)
+                return "DnsNotConfigured";
+            var proxies = config.Engine.Proxies;
+            if (proxies.Count > NetworkReports.Limit)
+                return "TooManyProxies";
+            var results = await Task.WhenAll(proxies.Select(proxy => monitor.ProbeAsync(proxy, server, token)))
+                .ConfigureAwait(false);
+            return results.All(ok => ok) ? null : "ProbeFailed";
+        }
+        finally { _gate.Release(); }
+    }
+
     private async Task ObserveAsync(IForwardingSession active)
     {
         await active.Completion.ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);

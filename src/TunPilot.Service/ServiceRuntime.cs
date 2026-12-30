@@ -71,8 +71,16 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     {
         try
         {
+            if (request.Command is nameof(ControlCommand.ProxyTest) or nameof(ControlCommand.DnsTest))
+            {
+                var error = await _controller.ProbeAsync(request.Command == nameof(ControlCommand.DnsTest), stop)
+                    .ConfigureAwait(false);
+                return Inspect(request) with { Error = error };
+            }
             if (request.Command is nameof(ControlCommand.Status) or nameof(ControlCommand.Logs)
-                or nameof(ControlCommand.Routes) or nameof(ControlCommand.Diagnostics) or nameof(ControlCommand.Validate))
+                or nameof(ControlCommand.Routes) or nameof(ControlCommand.Diagnostics) or nameof(ControlCommand.Validate)
+                or nameof(ControlCommand.Policy) or nameof(ControlCommand.ProxyStatus) or nameof(ControlCommand.DnsStatus)
+                or nameof(ControlCommand.NetworkDiagnostics))
                 return Inspect(request);
             var command = Enum.Parse<RuntimeCommand>(request.Command);
             var (status, failure) = await RunAsync(command, stop).ConfigureAwait(false);
@@ -151,12 +159,15 @@ internal sealed class ServiceRuntime : IAsyncDisposable
 
     private ControlResponse Inspect(ControlRequest request)
     {
-        bool diagnostics = request.Command == nameof(ControlCommand.Diagnostics);
+        bool diagnostics = request.Command is nameof(ControlCommand.Diagnostics) or nameof(ControlCommand.NetworkDiagnostics);
+        bool network = request.Command is nameof(ControlCommand.Policy) or nameof(ControlCommand.ProxyStatus)
+            or nameof(ControlCommand.DnsStatus) or nameof(ControlCommand.ProxyTest) or nameof(ControlCommand.DnsTest)
+            or nameof(ControlCommand.NetworkDiagnostics);
         bool validate = request.Command == nameof(ControlCommand.Validate);
         // 文件读取不阻塞其他客户端获取状态。
         RuntimeConfiguration? next = null;
         ConfigurationCheck? check = null;
-        if (diagnostics || validate)
+        if (diagnostics || validate || network)
         {
             try { next = RuntimeConfiguration.Load(_path); }
             catch (Exception error)
@@ -174,8 +185,11 @@ internal sealed class ServiceRuntime : IAsyncDisposable
             var monitor = status.Monitor;
             if (next is not null)
                 check = CheckConfiguration(next, status);
-            return new(ControlProtocol.Version, request.RequestId, validate ? check?.Error : null, Snapshot(status, !_closed))
+            var report = network ? NetworkReports.Create(status, next) : null;
+            string? failure = validate || network && !diagnostics && report is null ? check?.Error : null;
+            return new(ControlProtocol.Version, request.RequestId, failure, Snapshot(status, !_closed))
             {
+                Network = report,
                 Configuration = check,
                 Monitor = diagnostics && monitor is not null ?
                     new(monitor.Mode.ToString(), ErrorCode(monitor.EventError), ErrorCode(monitor.SnapshotError)) : null,

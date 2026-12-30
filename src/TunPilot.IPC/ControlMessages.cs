@@ -1,6 +1,10 @@
 namespace TunPilot.IPC;
 
-public enum ControlCommand { Status, Start, Stop, Restart, Reload, Validate, Diagnostics, Logs, Routes }
+public enum ControlCommand
+{
+    Status, Start, Stop, Restart, Reload, Validate, Diagnostics, Logs, Routes,
+    Policy, ProxyStatus, ProxyTest, DnsStatus, DnsTest, NetworkDiagnostics
+}
 
 public sealed record ControlRequest(int Version, Guid RequestId, string Command);
 
@@ -12,7 +16,20 @@ public sealed record ControlResponse(int Version, Guid RequestId, string? Error,
     public RuntimeEvent[]? Events { get; init; }
     public RouteEvent[]? Routes { get; init; }
     public string? PublishError { get; init; }
+    // 仅新命令返回此字段。旧版客户端严格拒绝未知字段，包括 null。
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public NetworkReport? Network { get; init; }
 }
+
+public sealed record NetworkReport(string Source, string DnsPolicy, long ConvertedDnsQueries, long FailedDnsQueries,
+    long ProxyDnsTcpConnections, long CapabilityDenied, long UdpDenied, long Ipv6Denied,
+    int ProxyCount, ProxyReport[] Proxies);
+
+public sealed record ProtocolFlags(bool Tcp4, bool Udp4, bool Tcp6, bool Udp6);
+
+public sealed record ProxyReport(int Index, ProtocolFlags? Declared, ProtocolFlags Opened, string State,
+    string? Operation, DateTimeOffset? CheckedAt, DateTimeOffset? LastSuccess, long Milliseconds, long Failures,
+    long ConsecutiveFailures, string? Error);
 
 public sealed record ConfigurationCheck(bool Valid, string? Error, string? Field, string? ApplyWith,
     int Addresses, int Routes, int ExcludedRoutes, int Proxies, bool DomainSniffing, string? DnsMode);

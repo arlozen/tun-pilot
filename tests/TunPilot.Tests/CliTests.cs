@@ -15,7 +15,13 @@ public sealed class CliTests
     [InlineData("reload", ControlCommand.Reload)]
     [InlineData("status", ControlCommand.Status)]
     [InlineData("validate", ControlCommand.Validate)]
-    [InlineData("diagnostics", ControlCommand.Diagnostics)]
+    [InlineData("diagnostics", ControlCommand.NetworkDiagnostics)]
+    [InlineData("policy", ControlCommand.Policy)]
+    [InlineData("proxy list", ControlCommand.ProxyStatus)]
+    [InlineData("proxy status", ControlCommand.ProxyStatus)]
+    [InlineData("PROXY TEST", ControlCommand.ProxyTest)]
+    [InlineData("dns status", ControlCommand.DnsStatus)]
+    [InlineData("dns test", ControlCommand.DnsTest)]
     [InlineData("logs", ControlCommand.Logs)]
     [InlineData("routes", ControlCommand.Routes)]
     public async Task ReturnsServiceErrorsWithoutRetrying(string input, ControlCommand expected)
@@ -24,7 +30,7 @@ public sealed class CliTests
         var errors = new StringWriter();
         var id = Guid.NewGuid();
         List<ControlCommand> sent = [];
-        var code = await ClientProgram.RunAsync([input, "--json"], (command, _) =>
+        var code = await ClientProgram.RunAsync([.. input.Split(' '), "--json"], (command, _) =>
         {
             sent.Add(command);
             return Task.FromResult(new ControlResponse(1, id, "Failed", null));
@@ -43,6 +49,10 @@ public sealed class CliTests
     [InlineData("", 2)]
     [InlineData("start,stop", 2)]
     [InlineData("1", 2)]
+    [InlineData("-1", 2)]
+    [InlineData("proxytest", 2)]
+    [InlineData("dns test extra", 2)]
+    [InlineData("proxy test --json --json", 2)]
     [InlineData("--help", 0)]
     public async Task HelpAndInvalidUsageNeverSend(string input, int expected)
     {
@@ -86,6 +96,8 @@ public sealed class CliTests
             Assert.Equal(0, await ClientProgram.RunAsync(["diagnostics"], client.SendAsync, output, errors, default));
             Assert.Contains("Stopped", output.ToString());
             Assert.Contains("文件配置有效", output.ToString());
+            Assert.Contains("DNS Observe", output.ToString());
+            Assert.Contains("outbounds[0] Unknown", output.ToString());
             Assert.Contains("近期分流（0）", output.ToString());
             using var stop = new CancellationTokenSource();
             var json = new StringWriter();

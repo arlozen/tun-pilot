@@ -2,7 +2,7 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.11 提供本机 IPC 和独立命令行客户端，可控制 Windows 服务或控制台中的转发会话，查看实时状态和近期分流决策。** TCP 可以从 TLS SNI 和明文 HTTP Host 提取域名。IPv4、IPv6 单播 TCP 和 UDP 支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
+**v0.12 支持按出口限制双栈 TCP/UDP、将 DNS 查询经代理转为 TCP，并通过 CLI 检查代理状态和探测断线恢复。** TCP 可以从 TLS SNI 和明文 HTTP Host 提取域名。IPv4、IPv6 单播 TCP 和 UDP 支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
 服务端可以独立运行，桌面端仍为类库。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 程序不修改系统代理、DNS 或防火墙。
 
@@ -59,6 +59,15 @@ dotnet run --no-build --project src/TunPilot.Cli -- diagnostics --json
 | `logs` | 当前进程最近 32 条命令和事件，按时间从早到晚排列 |
 | `routes` | 当前或刚停止会话最近 32 条分流决策，包含协议、目标端口、进程归属状态、域名来源、规则位置和出口类型 |
 | `diagnostics` | 汇总状态、配置检查、进程监视模式和错误、事件及分流记录。即使文件无效也可取回报告 |
+| `policy`、`proxy list`、`proxy status`、`dns status` | 查询同一份脱敏网络报告，含出口能力、建连、DNS 转发及能力拒绝统计 |
+| `proxy test` | 运行中主动向各代理协商 SOCKS5 无认证握手，不连接最终目标 |
+| `dns test` | 运行中通过每个已配置代理向 `ProxyTcp` 上游查询 `example.com` 的 A 记录，不写入关联缓存，仍检查出口 TCP 能力 |
+
+网络报告见 `Network`。运行时 `Session` 使用当前规则，未运行时 `File` 展示有效文件配置。代理按 `outbounds` 的零起始下标标识，最多展示 32 项。探测只允许在转发运行中显式触发，每个出口限时 5 秒，超过 32 项拒绝整次探测。任一探测失败返回 `ProbeFailed`，不会更改分流策略。只读查询不会触发探测。CLI 的 `diagnostics` 使用新增的 `NetworkDiagnostics`，原有协议 v1 命令保持原响应结构。
+
+- `Declared` 为声明限制，`Opened` 表示本次规则生效以来成功建立过的 TCP 连接或 UDP 关联。握手成功只验证协议协商。UDP 关联成功不证明公网回包可达。
+- `State` 描述最近操作。尚无结果为 `Unknown`，主动探测中为 `Checking`，成功为 `Available`，能力不支持或成功后首次失败为 `Degraded`，其他失败为 `Unavailable`。结合 `Operation`、时间和错误判断。重载后各代理重新统计，新连接继续按规则尝试，不会因故障切换到直连。
+- `ConvertedDnsQueries` 和 `FailedDnsQueries` 统计 UDP 转 TCP 的成功和失败，原生 TCP 另计建连。能力拒绝按原始请求统计，UDP 与 IPv6 两列可重叠。策略只约束正在转发的流量，服务退出后没有系统级断网保护。
 
 - 只读命令不改写状态文件、命令序号或事件记录。`Configuration` 描述当前文件，`ApplyWith` 给出应用该文件的方式，可能为 `Start`、`Reload`、`Restart`、`RestartHost`（重启服务进程或控制台）或 `Wait`（等待过渡状态结束）。它不判断文件是否改过，也不探测上游可达性。
 - `Routes` 记录最终选择，出口建连结果见 `Status.Traffic`。域名来源为 `Dns`、`Sniffed` 或 `None`。规则下标对应决策时的 `directApps` 或 `rules`，热重载前后的记录可同时存在。近期分流记录仅存于内存，不包含进程路径、地址、域名、规则值、代理名称或载荷。状态仍含主机进程 PID、时间和网卡名称，请勿提交实际诊断数据。
@@ -148,7 +157,7 @@ static async Task ForwardAsync(string rulesFile, CancellationToken stop)
 | `REJECT` | 回复 RST | 丢弃数据报 |
 
 - [转发器](src/TunPilot.Network/Forwarding/TunForwarder.cs) 按协议、两端地址和端口识别连接，首次观测时查询归属和 DNS 关联，按需等待 TCP 应用数据再选择出口。已有连接保留原出口，规则重载影响后续新连接。Windows 服务端每次复用 UDP 直连发送前都会重新查询绑定。发现重新绑定或归属不再唯一时，关闭原关联并按当前数据报重新分流。
-- [出口连接器](src/TunPilot.Proxy/OutboundConnector.cs) 仅支持无认证 SOCKS5。代理连接、握手或中继失败时不会改走直连。代理域名在接管期间使用启动时的解析结果。中继应返回与控制连接同族的 IP、通配地址或已预解析的同族主机名。新增代理域名或地址变更时，停止后重新启动转发。
+- [出口连接器](src/TunPilot.Proxy/OutboundConnector.cs) 仅支持无认证 SOCKS5。代理连接、握手或中继失败时不会改走直连。代理域名在接管期间使用启动时的解析结果。中继应返回与控制连接同族的 IP、通配地址或已预解析的同族主机名。新增代理域名或地址变更时，停止后重新启动转发。上表描述默认行为，代理 53 端口的例外见下文。
 - [Windows 出口选路](src/TunPilot.Network/Windows/WindowsSocketRouting.cs) 为直连、代理控制连接和 UDP 中继分别绑定源地址和非本隧道的发送接口。系统首选本隧道时，从其他可用接口按最长前缀和路由、接口的合计跃点数选择。无路径则连接失败，无需为每个直连目标修改路由。`ExcludedRoutes` 仍可用于让整台机器的指定目的流量绕过接管。
 - `ForwardingOptions` 默认允许同时 1024 条连接，每条最多排队 64 个包。建立超时 10 秒，TCP 空闲 10 分钟，UDP 空闲 60 秒。可从 `session.Forwarder` 查看 `ActiveConnections`、`DirectConnections`、`ProxiedConnections`、`RejectedConnections`、`FailedConnections`、`DroppedPackets` 和 `LastError`。单条连接失败不停止其他连接。
 - [本机 TCP 处理](src/TunPilot.Network/Forwarding/TcpFlow.cs) 支持分段、累计确认、重传和双向半关闭。单段数据最多 1200 字节，未协商窗口缩放或 SACK，乱序数据依靠发送方重传。[回包](src/TunPilot.Network/Forwarding/TransportPacket.cs) 重新计算校验和。转发器不处理实际 IP 分片、SOCKS5 UDP 分片、组播、网卡子网广播、IPv6 链路本地地址和 ICMP。超过 Wintun 单包上限的返回数据报会被丢弃。

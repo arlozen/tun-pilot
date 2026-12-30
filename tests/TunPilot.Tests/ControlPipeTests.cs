@@ -25,6 +25,31 @@ public sealed class ControlPipeTests : IDisposable
     }
 
     [Fact]
+    public async Task PolicyUsesRedactedFileWhileStoppedAndOldCommandsKeepOriginalShape()
+    {
+        await using var runtime = await OpenAsync();
+        var file = RuntimeConfigurationTests.Example
+            .Replace("\"outbounds\"", "\"dns\":{\"mode\":\"ProxyTcp\",\"server\":\"192.0.2.53\"},\"outbounds\"")
+            .Replace("\"port\": 1080", "\"port\": 1080,\"capabilities\":" + ProxyCapabilityTests.Tcp4);
+        File.WriteAllText(Config, file);
+        var old = await Client.SendAsync(ControlCommand.Diagnostics);
+        Assert.DoesNotContain("\"Network\"", JsonSerializer.Serialize(old));
+        var response = await Client.SendAsync(ControlCommand.NetworkDiagnostics);
+        var report = response.Network!;
+        Assert.Equal("File", report.Source);
+        Assert.Equal("ProxyTcp", report.DnsPolicy);
+        Assert.Equal(new ProtocolFlags(true, false, false, false), Assert.Single(report.Proxies).Declared);
+        Assert.Equal("Unknown", report.Proxies[0].State);
+        Assert.DoesNotContain("192.0.2.", JsonSerializer.Serialize(response));
+        Assert.DoesNotContain("DEFAULT", JsonSerializer.Serialize(response));
+        Assert.Equal("NotRunning", (await Client.SendAsync(ControlCommand.ProxyTest)).Error);
+        Assert.Equal("NotRunning", (await Client.SendAsync(ControlCommand.DnsTest)).Error);
+        File.WriteAllText(Config, "{}");
+        Assert.NotNull((await Client.SendAsync(ControlCommand.Policy)).Error);
+        Assert.Equal(old.Status!.CommandNumber, (await Client.SendAsync(ControlCommand.Status)).Status!.CommandNumber);
+    }
+
+    [Fact]
     public async Task DiagnosticsAreBoundedAndDoNotChangeStateOrExposeConfiguration()
     {
         await using var runtime = await OpenAsync();

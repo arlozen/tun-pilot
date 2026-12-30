@@ -17,7 +17,13 @@ internal static class Program
           validate      检查服务配置和应用方式
           logs          查看最近 32 条服务事件
           routes        查看最近 32 条分流决策
-          diagnostics   汇总状态、配置、进程监视、事件和分流决策
+          policy        查看出口能力、DNS 策略和拒绝计数
+          proxy list    按配置下标列出代理能力
+          proxy status  查看各代理的建连状态
+          proxy test    主动探测 SOCKS5 握手
+          dns status    查看 DNS 转发策略及计数
+          dns test      通过各代理向配置的 TCP DNS 上游查询 example.com
+          diagnostics   汇总状态、配置、进程监视、网络策略、事件和分流决策
         """;
 
     public static async Task<int> Main(string[] args)
@@ -43,19 +49,35 @@ internal static class Program
             output.WriteLine(Help);
             return 0;
         }
-        bool json = args.Contains("--json");
-        bool watch = args.Length != 0 && args[0].Equals("watch", StringComparison.OrdinalIgnoreCase);
-        var command = ControlCommand.Status;
-        if (args is not ([_] or [_, "--json"]) || !watch &&
-            (!Enum.TryParse(args[0], true, out command) || !Enum.IsDefined(command) ||
-                !command.ToString().Equals(args[0], StringComparison.OrdinalIgnoreCase)))
+        bool json = args is [.., "--json"];
+        var words = (json ? args[..^1] : args).Select(a => a.ToLowerInvariant()).ToArray();
+        bool watch = words is ["watch"];
+        ControlCommand? command = words switch
+        {
+            ["proxy", "list" or "status"] => ControlCommand.ProxyStatus,
+            ["proxy", "test"] => ControlCommand.ProxyTest,
+            ["dns", "status"] => ControlCommand.DnsStatus,
+            ["dns", "test"] => ControlCommand.DnsTest,
+            ["policy"] => ControlCommand.Policy,
+            ["diagnostics"] => ControlCommand.NetworkDiagnostics,
+            ["watch" or "status"] => ControlCommand.Status,
+            ["start"] => ControlCommand.Start,
+            ["stop"] => ControlCommand.Stop,
+            ["reload"] => ControlCommand.Reload,
+            ["restart"] => ControlCommand.Restart,
+            ["validate"] => ControlCommand.Validate,
+            ["routes"] => ControlCommand.Routes,
+            ["logs"] => ControlCommand.Logs,
+            _ => null
+        };
+        if (command is null)
             return Fail(2, "InvalidArguments", Help);
 
         try
         {
             do
             {
-                var response = await send(command, stop);
+                var response = await send(command.Value, stop);
                 if (json)
                     output.WriteLine(JsonSerializer.Serialize(response));
                 else
@@ -116,6 +138,18 @@ internal static class Program
             output.WriteLine(c.Valid ?
                 $"文件配置有效  应用方式 {c.ApplyWith}  地址 {c.Addresses}  路由 {c.Routes}  排除 {c.ExcludedRoutes}  代理 {c.Proxies}  DNS {c.DnsMode}  嗅探 {c.DomainSniffing}" :
                 $"文件配置无效  {c.Error}  配置节 {c.Field ?? "-"}");
+        if (response.Network is { } network)
+        {
+            static string Flags(ProtocolFlags? f) => f is null ? "未声明" :
+                $"TCP4={f.Tcp4} UDP4={f.Udp4} TCP6={f.Tcp6} UDP6={f.Udp6}";
+            output.WriteLine($"策略 {network.Source}  DNS {network.DnsPolicy}  UDP 转 TCP 成功 {network.ConvertedDnsQueries}  失败 {network.FailedDnsQueries}  原生 DNS TCP {network.ProxyDnsTcpConnections}");
+            output.WriteLine($"能力拒绝 {network.CapabilityDenied}  其中 UDP {network.UdpDenied}  IPv6 {network.Ipv6Denied}  代理 {network.Proxies.Length}/{network.ProxyCount}");
+            foreach (var p in network.Proxies)
+            {
+                output.WriteLine($"  outbounds[{p.Index}] {p.State}  {p.Operation ?? "-"}  {p.Milliseconds} ms  连续失败 {p.ConsecutiveFailures}  错误 {p.Error ?? "-"}  最近成功 {p.LastSuccess:O}");
+                output.WriteLine($"    声明 {Flags(p.Declared)}  已建连 {Flags(p.Opened)}");
+            }
+        }
         if (response.Monitor is { } m)
             output.WriteLine($"进程监视 {m.Mode}  事件错误 {m.EventError ?? "-"}  快照错误 {m.SnapshotError ?? "-"}");
         if (response.Events is { } events)
