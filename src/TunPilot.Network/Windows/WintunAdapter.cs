@@ -4,15 +4,26 @@ using System.Runtime.Versioning;
 
 namespace TunPilot.Network;
 
-/// <summary>管理一个 Wintun 网卡及会话。仅在调用方请求时收发三层包，不配置地址或路由。</summary>
+/// <summary>管理一个 Wintun 网卡及会话。只有显式调用 ConfigureNetwork 才会应用网络配置。</summary>
 public sealed class WintunAdapter : IDisposable
 {
     private static readonly Lock Creation = new();
     private readonly AdapterHandle _adapter;
+    private readonly TunNetworkChanges _network = new();
 
     public string Name { get; }
     public ulong Luid { get; }
     public bool IsOwner { get; }
+
+    /// <summary>是否还有本会话创建、尚未撤销的网络配置。部分恢复失败时也为 true。</summary>
+    public bool HasNetworkChanges
+    {
+        get
+        {
+            lock (_adapter)
+                return !_adapter.IsClosed && _network.HasChanges;
+        }
+    }
 
     public bool IsSessionActive
     {
@@ -76,15 +87,52 @@ public sealed class WintunAdapter : IDisposable
                 throw new ArgumentOutOfRangeException(nameof(ringCapacity));
             if (_adapter.Session != 0)
                 throw new InvalidOperationException("该网卡句柄已有活动会话。");
+            if (_network.HasChanges)
+                throw new InvalidOperationException("请先恢复上次会话的网络配置。");
 
             _adapter.StartSession(ringCapacity);
+        }
+    }
+
+    /// <summary>仅在拥有临时网卡的活动会话上配置网络。失败或取消时撤销已完成的步骤。</summary>
+    [SupportedOSPlatform("windows")]
+    public void ConfigureNetwork(TunNetworkConfiguration configuration, CancellationToken cancellationToken = default) =>
+        ConfigureNetwork(configuration, new WindowsTunNetwork(), cancellationToken);
+
+    internal void ConfigureNetwork(TunNetworkConfiguration configuration, ITunNetwork network,
+        CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(configuration);
+        cancellationToken.ThrowIfCancellationRequested();
+        var addresses = configuration.CopyAddresses();
+        lock (_adapter)
+        {
+            EnsureSession();
+            if (!IsOwner)
+                throw new InvalidOperationException("只能配置本句柄创建的临时网卡。");
+            if (_network.HasChanges)
+                throw new InvalidOperationException("请先恢复当前网络配置。");
+            _network.Apply(Luid, network, addresses, cancellationToken);
+        }
+    }
+
+    /// <summary>恢复网络配置并保留会话。可重复调用，失败时可重试剩余项。</summary>
+    public void RestoreNetwork()
+    {
+        lock (_adapter)
+        {
+            if (!_adapter.IsClosed)
+                _network.Restore();
         }
     }
 
     public void StopSession()
     {
         lock (_adapter)
-            _adapter.StopSession();
+        {
+            try { RestoreNetwork(); }
+            finally { _adapter.StopSession(); }
+        }
     }
 
     /// <summary>读取 Windows 发往隧道的一个原始 IP 包。队列为空时立即返回 false。</summary>
@@ -148,7 +196,10 @@ public sealed class WintunAdapter : IDisposable
     public void Dispose()
     {
         lock (_adapter)
-            _adapter.Dispose();
+        {
+            try { RestoreNetwork(); }
+            finally { _adapter.Dispose(); }
+        }
     }
 
     // 用一个 SafeHandle 管理两项关联资源，确保即使遗忘 Dispose 也先结束会话再关闭网卡。

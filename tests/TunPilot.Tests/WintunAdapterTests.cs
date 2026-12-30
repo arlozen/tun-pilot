@@ -301,7 +301,7 @@ public sealed class WintunAdapterTests
         Assert.True(ready.SafeWaitHandle.IsClosed);
     }
 
-    private sealed class WintunStub : IWintunApi
+    internal sealed class WintunStub : IWintunApi
     {
         public List<string> Calls { get; } = [];
         public bool NameInUse { get; init; }
