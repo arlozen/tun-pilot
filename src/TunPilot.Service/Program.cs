@@ -12,15 +12,18 @@ internal static class Program
                 Console.WriteLine("配置校验通过。");
                 return 0;
             }
-            if (args is not ["--console", "--config", var path])
+            if (args is not ["--console" or "--service", "--config", var path] ||
+                string.IsNullOrWhiteSpace(path) || args[0] == "--service" && !Path.IsPathFullyQualified(path))
             {
-                Console.Error.WriteLine("TunPilot.Service --validate-config <file> | --console --config <file>");
+                Console.Error.WriteLine("TunPilot.Service --validate-config <file> | --console --config <file> | --service --config <absolute-file>");
                 return 2;
             }
 
             using var instance = new Mutex(false, @"Global\TunPilot.Service", out bool first);
             if (!first)
                 throw new InvalidOperationException("已有 TunPilot 服务或控制台正在运行。");
+            if (args[0] == "--service")
+                return WindowsServiceHost.RunService(path);
             return await RunConsoleAsync(Path.GetFullPath(path));
         }
         catch (Exception error)
@@ -51,7 +54,7 @@ internal static class Program
                 if (line is null || line.Trim().Equals("exit", StringComparison.OrdinalIgnoreCase))
                     break;
                 if (!Enum.TryParse<RuntimeCommand>(line.Trim(), ignoreCase: true, out var command) ||
-                    !Enum.IsDefined(command))
+                    !Enum.IsDefined(command) || !command.ToString().Equals(line.Trim(), StringComparison.OrdinalIgnoreCase))
                 {
                     Console.Error.WriteLine("未知命令。");
                     continue;

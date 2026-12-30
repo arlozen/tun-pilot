@@ -6,6 +6,7 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="TunPilot.Tests" />
+    <PackageReference Include="System.ServiceProcess.ServiceController" Version="10.0.16" />
     <ProjectReference Include="../TunPilot.Core/TunPilot.Core.csproj" />
     <ProjectReference Include="../TunPilot.Routing/TunPilot.Routing.csproj" />
     <ProjectReference Include="../TunPilot.Network/TunPilot.Network.csproj" />

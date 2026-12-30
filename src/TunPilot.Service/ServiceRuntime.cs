@@ -16,6 +16,8 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     private readonly DateTimeOffset _created = DateTimeOffset.UtcNow;
     private readonly Task _reporting;
     private Exception? _lastFault;
+    private string? _lastCommand, _commandError;
+    private long _commandNumber;
     private bool _closed;
 
     internal ServiceRuntime(string path, RuntimeConfiguration.LogOptions logging, ForwardingController controller)
@@ -112,6 +114,12 @@ internal sealed class ServiceRuntime : IAsyncDisposable
             var status = _controller.Status;
             if (status.Error is not null && status.Error != _lastFault)
                 action ??= "Fault";
+            if (action is not null)
+            {
+                _commandNumber++;
+                _lastCommand = action;
+                _commandError = ErrorCode(error);
+            }
             var f = status.Forwarder;
             var (tcp, udp) = f?.ActiveByProtocol ?? (0, 0);
             var now = DateTimeOffset.UtcNow;
@@ -129,7 +137,8 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                     f.QueueFullDrops, f.ConnectionLimitDrops, f.UnmatchedTcpDrops,
                     f.SendRingDrops, f.OversizedDrops, LastError = ErrorCode(f.LastError)
                 },
-                Error = ErrorCode(status.Error), CommandError = ErrorCode(error)
+                Error = ErrorCode(status.Error), LastCommand = _lastCommand,
+                CommandNumber = _commandNumber, CommandError = _commandError
             });
             var file = _path + ".status.json";
             File.WriteAllText(file + ".tmp", json);

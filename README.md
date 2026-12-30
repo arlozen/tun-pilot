@@ -2,7 +2,7 @@
 
 TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用户按进程、域名或目标地址配置规则，为连接选择直连、指定代理或拒绝。
 
-**v0.9 支持从 TCP 连接的 TLS SNI 和明文 HTTP Host 提取域名。** 即使 DNS 查询没经过 Wintun，或多个域名共用一个 IP，仍可按本次连接的域名分流。IPv4、IPv6 单播 TCP 和 UDP 继续支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
+**v0.10 支持 Windows 服务和独立控制台，统一管理配置、转发会话和运行状态。** TCP 可以从 TLS SNI 和明文 HTTP Host 提取域名。IPv4、IPv6 单播 TCP 和 UDP 支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
 服务端可以独立运行，桌面端仍为类库。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 程序不修改系统代理、DNS 或防火墙。
 
@@ -38,6 +38,47 @@ dotnet run --no-build --project src/TunPilot.Service -- --console --config C:\Tu
 `autoStart` 为 true 时启动即转发。输入 `start`、`stop`、`restart`、`reload`、`status` 控制会话，`exit`、输入结束或 Ctrl+C 退出并清理。每次启动和重载读取完整文件。热重载仅支持 `routing`，新增未预解析的代理域名、网卡和转发参数变化需重启会话，日志参数变化需重启进程。配置校验失败保留原会话，重启通过校验后先关闭旧会话，若新会话启动失败则报告故障。
 
 状态写入配置路径加 `.status.json`，事件写入同路径加 `.log`，达到上限轮换至 `.log.1`。每次会话独立统计去重后的应用载荷、过滤与丢包原因和可唯一关联的 DNS 地址数。`LastProxyAttempt` 只报告最近一次代理建连结果。停止后保留上一会话统计，进程强退时文件可能过期，请核对时间戳和 PID。
+
+## Windows 服务
+
+仅在已建立检查点的 Windows 11 x64 测试虚拟机内以管理员权限执行。安装 .NET 10，先按下文校验并解压 Wintun 到 `artifacts/wintun-sdk`。从仓库根目录发布到一个新的、仅管理员和 SYSTEM 可写的目录。服务以 LocalSystem 运行，请保护可执行文件、配置、日志和所有父目录，勿使用普通用户可写目录。配置使用绝对路径。服务与控制台共用全局单实例限制。
+
+```powershell
+$ErrorActionPreference = 'Stop'
+$app = Join-Path $env:ProgramFiles 'TunPilot'
+if ((Test-Path $app) -or (Get-Service TunPilot -ErrorAction SilentlyContinue)) { throw 'Already installed' }
+dotnet publish src/TunPilot.Service -c Release --self-contained false -o $app
+if ($LASTEXITCODE) { throw 'Publish failed' }
+Copy-Item artifacts/wintun-sdk/wintun/bin/amd64/wintun.dll $app
+Copy-Item artifacts/wintun-sdk/wintun/LICENSE.txt "$app\Wintun-LICENSE.txt"
+Copy-Item examples/config.json "$app\config.json"
+& "$app\TunPilot.Service.exe" --validate-config "$app\config.json"
+if ($LASTEXITCODE) { throw 'Invalid configuration' }
+$bin = '"{0}\TunPilot.Service.exe" --service --config "{0}\config.json"' -f $app
+New-Service -Name TunPilot -BinaryPathName $bin -StartupType Manual
+Start-Service TunPilot
+Get-Content "$app\config.json.status.json" -Raw | ConvertFrom-Json
+```
+
+示例启动后 Windows 服务为 Running，转发为 Stopped。先将示例代理和路由替换为可达的实验配置并重新校验。通过管理员 PowerShell 中的 `sc.exe control TunPilot 128` 启动转发。命令返回只表示请求已送达，每次操作后等状态文件的 `CommandNumber` 更新，核对 `LastCommand`、`State`、`Revision` 和 `CommandError`。服务重启后序号重新计数。发生会话故障时检查 `Error` 和系统中网卡、路由的实际状态。
+
+| 控制码 | 功能 |
+| --- | --- |
+| 128 | 按当前配置启动转发，运行中重复启动不替换会话 |
+| 129 | 停止转发并恢复网络，服务继续运行 |
+| 130 | 校验配置后重启转发 |
+| 131 | 热重载规则，不更改已有连接的出口 |
+| 132 | 立即写出状态 |
+
+代理失败不会自动转为直连。上游必须分别支持所需的 TCP、UDP 和地址族。服务停止会释放网卡、恢复原路径，进程强退后依赖 Windows 移除临时设备，不提供进程退出后的流量阻断。Windows 服务是否随系统启动由服务管理器控制，`autoStart` 只控制进程启动后是否立即转发。
+
+卸载前先停止服务，检查测试网卡及其路由消失，必要时恢复虚拟机检查点。以下操作保留配置、日志和发布文件。
+
+```powershell
+Stop-Service TunPilot -ErrorAction Stop
+sc.exe delete TunPilot
+if ($LASTEXITCODE) { throw 'Service deletion failed' }
+```
 
 ## 启动 TCP 和 UDP 转发
 
@@ -432,14 +473,14 @@ foreach (var id in new[] { child, standalone })
 | 项目 | 职责 |
 | --- | --- |
 | [TunPilot.Desktop](src/TunPilot.Desktop/) | Windows 桌面端，编辑配置、展示状态 |
-| [TunPilot.Service](src/TunPilot.Service/) | 组装 Windows 进程监视、连接归属、分流与出口，管理转发会话生命周期 |
+| [TunPilot.Service](src/TunPilot.Service/) | Windows 服务与控制台，校验配置，组装进程监视、连接归属、分流与出口，管理转发和状态 |
 | [TunPilot.IPC](src/TunPilot.IPC/) | 桌面端与服务端之间的消息和通信契约 |
 | [TunPilot.Core](src/TunPilot.Core/) | 跨模块共享的领域类型和抽象 |
 | [TunPilot.Network](src/TunPilot.Network/) | Wintun、双栈地址与路由、接管与恢复、IP 包收发、TCP/UDP 转发、TLS SNI 和 HTTP Host 嗅探、出口接口选择、Windows 进程监视和连接归属 |
 | [TunPilot.Routing](src/TunPilot.Routing/) | 分流配置校验、白名单及继承判断、规则匹配与出站决策 |
 | [TunPilot.Dns](src/TunPilot.Dns/) | 接管前解析代理域名，主动查询 DNS，跟踪问答并按 TTL 关联域名与地址 |
 | [TunPilot.Proxy](src/TunPilot.Proxy/) | DIRECT 和无认证 SOCKS5 的 TCP 连接及 UDP 关联 |
-| [TunPilot.Tests](tests/TunPilot.Tests/) | 核心模块和通信契约的自动化测试 |
+| [TunPilot.Tests](tests/TunPilot.Tests/) | 核心模块、服务配置、生命周期和运行状态的自动化测试 |
 
 桌面端只引用 IPC。服务端引用 IPC、Core 和四个功能模块。Network、Routing、Dns、Proxy 分别依赖 Core，彼此独立。Core 和 IPC 均无项目依赖。
 
