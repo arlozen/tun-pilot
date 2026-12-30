@@ -1,4 +1,5 @@
 using System.Diagnostics.CodeAnalysis;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 
@@ -43,6 +44,23 @@ public sealed class WintunAdapter : IDisposable, IAsyncDisposable
     /// <summary>创建临时网卡。释放创建句柄时由 Wintun 移除该网卡。</summary>
     [SupportedOSPlatform("windows")]
     public static WintunAdapter Create(string name) => new(name, create: true);
+
+    /// <summary>服务强退后，系统可能保留已断开的临时接口。此时使用独立名称，不操作旧设备。</summary>
+    [SupportedOSPlatform("windows")]
+    public static WintunAdapter CreateForSession(string name)
+    {
+        ValidateName(name);
+        var prior = NetworkInterface.GetAllNetworkInterfaces().FirstOrDefault(item =>
+            string.Equals(item.Name, name, StringComparison.OrdinalIgnoreCase));
+        if (prior is not null && IsInactiveTunnel(prior.Description, prior.OperationalStatus,
+            prior.GetIPProperties().UnicastAddresses.Count))
+            name = $"TunPilot-{Guid.NewGuid():N}";
+        return Create(name);
+    }
+
+    internal static bool IsInactiveTunnel(string description, OperationalStatus state, int addresses) =>
+        state == OperationalStatus.Down && addresses == 0 &&
+        (description == "TunPilot Tunnel" || description.StartsWith("TunPilot Tunnel #", StringComparison.Ordinal));
 
     /// <summary>仅打开已有网卡。释放此句柄不会移除网卡，也不会延长创建者的生命周期。</summary>
     [SupportedOSPlatform("windows")]

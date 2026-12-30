@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
+using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using TunPilot.Network;
 using Xunit;
@@ -8,6 +9,16 @@ namespace TunPilot.Tests;
 
 public sealed class WintunAdapterTests
 {
+    [Theory]
+    [InlineData("TunPilot Tunnel", OperationalStatus.Down, 0, true)]
+    [InlineData("TunPilot Tunnel #2", OperationalStatus.Down, 0, true)]
+    [InlineData("TunPilot Tunnel", OperationalStatus.Down, 1, false)]
+    [InlineData("TunPilot Tunnel", OperationalStatus.Up, 0, false)]
+    [InlineData("Other Tunnel", OperationalStatus.Down, 0, false)]
+    public void OnlyDisconnectedUnaddressedTunnelAllowsAnAlternateName(string description,
+        OperationalStatus state, int addresses, bool expected) =>
+        Assert.Equal(expected, WintunAdapter.IsInactiveTunnel(description, state, addresses));
+
     [Fact]
     public void CreatingAndOpeningKeepSeparateHandlesAndCloseInOrder()
     {

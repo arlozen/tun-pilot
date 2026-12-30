@@ -8,6 +8,7 @@ internal enum ForwardingState { Stopped, Starting, Running, Stopping, Faulted }
 internal interface IForwardingSession : IAsyncDisposable
 {
     Task Completion { get; }
+    string AdapterName { get; }
     TunForwarder Forwarder { get; }
     DnsAssociationCache Dns { get; }
 }
@@ -16,13 +17,14 @@ internal interface IForwardingSession : IAsyncDisposable
 internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSession session) : IForwardingSession
 {
     public Task Completion => session.Completion;
+    public string AdapterName => adapter.Name;
     public TunForwarder Forwarder => session.Forwarder;
     public DnsAssociationCache Dns => session.Dns;
 
     public static async Task<IForwardingSession> StartAsync(RuntimeConfiguration config, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
-        var adapter = WintunAdapter.Create(config.Name);
+        var adapter = WintunAdapter.CreateForSession(config.Name);
         try
         {
             adapter.StartSession();
@@ -88,7 +90,7 @@ internal sealed class ForwardingController(
                     throw new IOException("启动期间转发会话已结束。");
                 }
                 _status = new(ForwardingState.Running, _status.Revision + 1,
-                    DateTimeOffset.UtcNow, config.Name, active.Forwarder, active.Dns);
+                    DateTimeOffset.UtcNow, active.AdapterName, active.Forwarder, active.Dns);
                 _ = ObserveAsync(active);
             }
             catch (OperationCanceledException) when (startup.IsCancellationRequested && _session is null)

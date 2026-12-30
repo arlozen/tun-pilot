@@ -29,6 +29,22 @@ public sealed class ServiceRuntimeTests : IDisposable
     }
 
     [Fact]
+    public async Task BriefReaderLockDoesNotRunCommandTwice()
+    {
+        File.WriteAllText(Config, RuntimeConfigurationTests.Example);
+        await using var runtime = await ServiceRuntime.OpenAsync(Config);
+        using var reader = File.OpenRead(Config + ".status.json");
+        var command = Task.Run(() => runtime.ExecuteAsync(RuntimeCommand.Stop));
+        await Task.Delay(70);
+        reader.Dispose();
+        await command;
+        var status = ReadStatus();
+        Assert.Equal(2, status.GetProperty("CommandNumber").GetInt32());
+        Assert.Equal("Stop", status.GetProperty("LastCommand").GetString());
+        Assert.Equal(JsonValueKind.Null, status.GetProperty("CommandError").ValueKind);
+    }
+
+    [Fact]
     public async Task InvalidReplacementIsRejectedBeforeRestart()
     {
         var controller = new ForwardingController((_, _) => throw new InvalidOperationException());

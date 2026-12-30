@@ -14,6 +14,7 @@ public sealed class ForwardingControllerTests
     {
         public TaskCompletionSource End { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Completion => End.Task;
+        public string AdapterName => "Session-Adapter";
         public TunPilot.Dns.DnsAssociationCache Dns { get; } = new();
         public TunForwarder Forwarder { get; } = new((_, _) => ValueTask.FromResult(Outbound.Reject), new OutboundConnector());
         public int Closed { get; private set; }
@@ -44,6 +45,7 @@ public sealed class ForwardingControllerTests
         Assert.Single(sessions);
         await controller.StartAsync(Config, restart: true);
         Assert.Equal(2, sessions.Count);
+        Assert.Equal("Session-Adapter", controller.Status.Adapter);
         Assert.Equal(ForwardingState.Running, controller.Status.State);
         Assert.Equal(2, controller.Status.Revision);
         Assert.Equal(0, sessions[1].Closed);

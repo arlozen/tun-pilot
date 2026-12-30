@@ -141,8 +141,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 CommandNumber = _commandNumber, CommandError = _commandError
             });
             var file = _path + ".status.json";
-            File.WriteAllText(file + ".tmp", json);
-            File.Move(file + ".tmp", file, overwrite: true);
+            ReplaceStatus(file, json);
             if (action is not null)
             {
                 string log = _path + ".log";
@@ -157,6 +156,24 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 _lastFault = status.Error;
             }
             return json;
+        }
+    }
+
+    // Windows 读者和杀毒软件可能短暂阻止原子替换。只重试文件操作，不重复执行控制命令。
+    private static void ReplaceStatus(string file, string json)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            try
+            {
+                File.WriteAllText(file + ".tmp", json);
+                File.Move(file + ".tmp", file, overwrite: true);
+                return;
+            }
+            catch (Exception error) when (attempt < 5 && error is IOException or UnauthorizedAccessException)
+            {
+                Thread.Sleep(20 << attempt);
+            }
         }
     }
 
