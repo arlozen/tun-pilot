@@ -16,8 +16,9 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     private readonly PeriodicTimer _timer;
     private readonly Lock _output = new();
     private readonly SemaphoreSlim _commands = new(1);
+    private readonly SemaphoreSlim _publication = new(1);
     private readonly RecentHistory<RuntimeEvent> _events = new();
-    private string? _publishError;
+    private volatile string? _publishError;
     private ControlServer? _server;
     private readonly DateTimeOffset _created = DateTimeOffset.UtcNow;
     private readonly Task _reporting;
@@ -41,11 +42,11 @@ internal sealed class ServiceRuntime : IAsyncDisposable
         var runtime = new ServiceRuntime(path, config.Logging, new(OwnedSession.StartAsync));
         try
         {
-            runtime.Publish("Open");
+            await runtime.PublishAsync("Open").ConfigureAwait(false);
             if (config.AutoStart)
             {
                 await runtime._controller.StartAsync(config).ConfigureAwait(false);
-                runtime.Publish("AutoStart");
+                await runtime.PublishAsync("AutoStart").ConfigureAwait(false);
             }
             if (pipeName is not null)
                 runtime._server = new(runtime, pipeName);
@@ -98,7 +99,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
             Exception? failure = null;
             try { await ApplyAsync(command).ConfigureAwait(false); }
             catch (Exception error) { failure = error; }
-            return (Publish(command.ToString(), failure), failure);
+            return (await PublishAsync(command.ToString(), failure).ConfigureAwait(false), failure);
         }
         finally { _commands.Release(); }
     }
@@ -132,7 +133,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
     {
         while (await _timer.WaitForNextTickAsync().ConfigureAwait(false))
         {
-            try { Publish(null); }
+            try { await PublishAsync(null).ConfigureAwait(false); }
             catch (Exception error) when (error is IOException or UnauthorizedAccessException)
             {
                 // 临时文件锁或磁盘已满时仍允许停止并恢复网络，下一个周期重试。
@@ -213,7 +214,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
             ErrorCode(status.Error), _lastCommand, _commandNumber, _commandError);
     }
 
-    private RuntimeStatus Publish(string? action, Exception? error = null)
+    private (RuntimeStatus Snapshot, RuntimeEvent? Entry) Capture(string? action, Exception? error)
     {
         lock (_output)
         {
@@ -235,30 +236,40 @@ internal sealed class ServiceRuntime : IAsyncDisposable
                 _events.Add(entry);
                 _lastFault = status.Error;
             }
-            try
-            {
-                ReplaceStatus(_path + ".status.json", JsonSerializer.Serialize(snapshot));
-                if (entry is not null)
-                {
-                    string log = _path + ".log";
-                    var line = JsonSerializer.Serialize(entry) + Environment.NewLine;
-                    if (File.Exists(log) && new FileInfo(log).Length + System.Text.Encoding.UTF8.GetByteCount(line) > _logging.MaxBytes)
-                        File.Move(log, log + ".1", overwrite: true);
-                    File.AppendAllText(log, line);
-                }
-                _publishError = null;
-            }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
-            {
-                _publishError = ErrorCode(failure);
-                throw;
-            }
-            return snapshot;
+            _closed = action == "Close";
+            return (snapshot, entry);
         }
     }
 
+    // 写文件按快照顺序串行执行。锁定文件时，IPC 仍能读取内存状态。
+    private async Task<RuntimeStatus> PublishAsync(string? action, Exception? error = null)
+    {
+        await _publication.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var (snapshot, entry) = Capture(action, error);
+            await ReplaceStatusAsync(_path + ".status.json", JsonSerializer.Serialize(snapshot)).ConfigureAwait(false);
+            if (entry is not null)
+            {
+                string log = _path + ".log";
+                var line = JsonSerializer.Serialize(entry) + Environment.NewLine;
+                if (File.Exists(log) && new FileInfo(log).Length + System.Text.Encoding.UTF8.GetByteCount(line) > _logging.MaxBytes)
+                    File.Move(log, log + ".1", overwrite: true);
+                File.AppendAllText(log, line);
+            }
+            _publishError = null;
+            return snapshot;
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException)
+        {
+            _publishError = ErrorCode(failure);
+            throw;
+        }
+        finally { _publication.Release(); }
+    }
+
     // Windows 读者和杀毒软件可能短暂阻止原子替换。只重试文件操作，不重复执行控制命令。
-    private static void ReplaceStatus(string file, string json)
+    private static async Task ReplaceStatusAsync(string file, string json)
     {
         for (int attempt = 0; ; attempt++)
         {
@@ -270,7 +281,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
             }
             catch (Exception error) when (attempt < 5 && error is IOException or UnauthorizedAccessException)
             {
-                Thread.Sleep(20 << attempt);
+                await Task.Delay(20 << attempt).ConfigureAwait(false);
             }
         }
     }
@@ -284,11 +295,7 @@ internal sealed class ServiceRuntime : IAsyncDisposable
         {
             await draining.ConfigureAwait(false);
             await _reporting.ConfigureAwait(false);
-            lock (_output)
-            {
-                Publish("Close");
-                _closed = true;
-            }
+            await PublishAsync("Close").ConfigureAwait(false);
         }
     }
 }

@@ -1,4 +1,5 @@
 using System.Text.Json;
+using TunPilot.IPC;
 using TunPilot.Service;
 using Xunit;
 
@@ -34,8 +35,12 @@ public sealed class ServiceRuntimeTests : IDisposable
         File.WriteAllText(Config, RuntimeConfigurationTests.Example);
         await using var runtime = await ServiceRuntime.OpenAsync(Config);
         using var reader = File.OpenRead(Config + ".status.json");
-        var command = Task.Run(() => runtime.ExecuteAsync(RuntimeCommand.Stop));
-        await Task.Delay(70);
+        var command = runtime.ExecuteAsync(RuntimeCommand.Stop);
+        Assert.False(command.IsCompleted);
+        var live = await runtime.HandleAsync(new(ControlProtocol.Version, Guid.NewGuid(), "Status"), default);
+        Assert.Equal(2, live.Status!.CommandNumber);
+        Assert.Equal("Stop", live.Status.LastCommand);
+        Assert.Equal("Open", ReadStatus().GetProperty("LastCommand").GetString());
         reader.Dispose();
         await command;
         var status = ReadStatus();

@@ -12,7 +12,7 @@ public sealed class ControlClient(string pipeName = ControlProtocol.PipeName)
             throw new ArgumentOutOfRangeException(nameof(command));
         using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut,
             PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
-        await pipe.ConnectAsync(2000, cancellationToken).ConfigureAwait(false);
+        await ConnectAsync(pipe, cancellationToken).ConfigureAwait(false);
         var request = new ControlRequest(ControlProtocol.Version, Guid.NewGuid(), command.ToString());
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(45));
@@ -28,6 +28,28 @@ public sealed class ControlClient(string pipeName = ControlProtocol.PipeName)
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             throw new TimeoutException("等待 IPC 响应超时。");
+        }
+    }
+
+    // Windows 等待空闲管道时会占用工作线程。分段等待，为其他连接读写和服务端处理留出线程。
+    private static async Task ConnectAsync(NamedPipeClientStream pipe, CancellationToken token)
+    {
+        long deadline = Environment.TickCount64 + 2000;
+        while (true)
+        {
+            token.ThrowIfCancellationRequested();
+            int remaining = (int)(deadline - Environment.TickCount64);
+            if (remaining <= 0)
+                throw new TimeoutException();
+            try
+            {
+                await pipe.ConnectAsync(Math.Min(remaining, 25), token).ConfigureAwait(false);
+                return;
+            }
+            catch (TimeoutException)
+            {
+                await Task.Delay(25, token).ConfigureAwait(false);
+            }
         }
     }
 }
