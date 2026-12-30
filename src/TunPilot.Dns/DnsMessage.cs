@@ -117,6 +117,33 @@ internal static class DnsMessage
         return true;
     }
 
+    // 透明转发只匹配问题和消息边界，不把其他记录类型写进 A/AAAA 关联缓存。
+    internal static DnsQuestion Inspect(ReadOnlySpan<byte> message, bool reply, out int questionEnd, out int limit)
+    {
+        var reader = new Reader(message);
+        if (!reader.ReadQuestion(reply, out var question, out _, anyType: true) ||
+            !reply && (reader.Answers != 0 || reader.Authorities != 0))
+            throw new InvalidDataException("DNS 问题无效。");
+        questionEnd = reader.Position;
+        for (int i = 0; i < reader.Answers; i++)
+        {
+            if (!reader.ReadRecord(out _, out int type, out _, out _, out int end) || type == Opt)
+                throw new InvalidDataException("DNS 记录无效。");
+            if (type is Cname or 2 or 12)
+            {
+                if (!reader.ReadName(out _) || reader.Position != end)
+                    throw new InvalidDataException("DNS 名称无效。");
+            }
+            else if (type is A or Aaaa && end - reader.Position != (type == A ? 4 : 16))
+                throw new InvalidDataException("DNS 地址长度无效。");
+            reader.Position = end;
+        }
+        if (!reader.ReadRemaining())
+            throw new InvalidDataException("DNS 消息边界无效。");
+        limit = reader.UdpSize;
+        return question;
+    }
+
     private ref struct Reader(ReadOnlySpan<byte> message)
     {
         private readonly ReadOnlySpan<byte> bytes = message;
@@ -125,7 +152,9 @@ internal static class DnsMessage
         internal int Answers, Authorities;
         private int _additional;
 
-        internal bool ReadQuestion(bool reply, out DnsQuestion question, out int flags)
+        internal int UdpSize = 512;
+
+        internal bool ReadQuestion(bool reply, out DnsQuestion question, out int flags, bool anyType = false)
         {
             question = default;
             flags = 0;
@@ -142,8 +171,13 @@ internal static class DnsMessage
             if (Answers + Authorities + _additional > 512 || !ReadName(out string name) || Position + 4 > bytes.Length)
                 return false;
             int type = Read16();
-            if (type is not (A or Aaaa) || Read16() != 1)
+            if (type == 0 || !anyType && type is not (A or Aaaa) || Read16() != 1)
                 return false;
+            if (anyType)
+            {
+                question = new((ushort)id, name, (ushort)type);
+                return true;
+            }
             try { question = new((ushort)id, DomainName.Normalize(name), (ushort)type); }
             catch (ArgumentException) { return false; }
             return true;
@@ -171,7 +205,7 @@ internal static class DnsMessage
             bool opt = false;
             for (int i = 0; i < Authorities + _additional; i++)
             {
-                if (!ReadRecord(out string owner, out int type, out _, out uint ttl, out int end))
+                if (!ReadRecord(out string owner, out int type, out int group, out uint ttl, out int end))
                     return false;
                 if (type == Opt)
                 {
@@ -179,6 +213,7 @@ internal static class DnsMessage
                     if (i < Authorities || opt || owner.Length != 0 || (ttl >> 16) != 0)
                         return false;
                     opt = true;
+                    UdpSize = Math.Clamp(group, 512, 1232);
                 }
                 Position = end;
             }
