@@ -139,6 +139,23 @@ public sealed class OutboundConnectorTests : IDisposable
     }
 
     [Fact]
+    public async Task DisposingActiveAssociationEndsControlStreamWithEof()
+    {
+        using var listener = Listen(out var proxy);
+        using var relay = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var connector = new OutboundConnector(lookup: _ => [IPAddress.Loopback]);
+        var pending = connector.OpenUdpAsync(proxy, new IPEndPoint(IPAddress.Loopback, 53), Token);
+        using var control = await GreetAsync(listener);
+        await ExpectAsync(control, "05030001000000000000");
+        byte[] reply = Convert.FromHexString("050000017F0000010000");
+        BinaryPrimitives.WriteUInt16BigEndian(reply.AsSpan(8), (ushort)((IPEndPoint)relay.Client.LocalEndPoint!).Port);
+        await control.WriteAsync(reply, Token);
+        var association = await pending;
+        await association.DisposeAsync();
+        Assert.Equal(0, await control.ReadAsync(new byte[1], Token));
+    }
+
+    [Fact]
     public async Task RejectDoesNotOpenSocketsAndCancellationInterruptsHandshake()
     {
         using var listener = Listen(out var proxy);

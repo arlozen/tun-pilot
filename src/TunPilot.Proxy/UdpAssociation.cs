@@ -65,7 +65,10 @@ internal sealed class UdpAssociation(Socket datagrams, Socket? control = null, b
     public async ValueTask DisposeAsync()
     {
         datagrams.Dispose();
-        control?.Dispose();
+        // Windows 在挂起 ReceiveAsync 时直接释放套接字可能发 RST，先显式结束控制流。
+        try { control?.Shutdown(SocketShutdown.Both); }
+        catch (Exception error) when (error is SocketException or ObjectDisposedException) { }
+        finally { control?.Dispose(); }
         await _watch;
     }
 }
