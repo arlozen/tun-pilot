@@ -76,6 +76,50 @@ public sealed partial class TunForwarderTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
+    public async Task ProxyDnsOutageDoesNotDiscardQueuedQuestions(bool timeout)
+    {
+        var server = IPAddress.Parse("192.0.2.53");
+        var key = new ConnectionKey(ProtocolType.Udp, server, 53, IPAddress.Parse("192.0.2.1"),
+            49000, DateTimeOffset.UnixEpoch);
+        var query = DnsMessage.CreateQuery("site.example", AddressFamily.InterNetwork, out _);
+        var proxy = new Outbound.Socks5("proxy", "proxy.example", 1080);
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var forwarder = new TunForwarder((_, _) => ValueTask.FromResult(new OutboundPlan(new Outbound.DnsTcp(proxy, server))),
+            _connector, new ForwardingOptions { ConnectTimeout = TimeSpan.FromMilliseconds(500) })
+        {
+            ExchangeDns = async (selected, _, packet, token) =>
+            {
+                Assert.Same(proxy, selected);
+                if (started.TrySetResult())
+                {
+                    await release.Task.WaitAsync(token);
+                    throw new IOException("proxy unavailable");
+                }
+                return DnsSamples.Reply(packet.ToArray());
+            }
+        };
+        _running = forwarder.RunAsync(_outgoing.Take, bytes => _replies.Writer.TryWrite(bytes), Token);
+        _outgoing.Add(TransportPacket.Udp(key, query));
+        await started.Task.WaitAsync(Token);
+        query[0] ^= 1;
+        _outgoing.Add(TransportPacket.Udp(key, query));
+        while (_outgoing.Count != 0)
+            await Task.Delay(5, Token);
+        if (!timeout)
+            release.SetResult();
+        Assert.Equal(DnsSamples.Reply(query), (await ReadAsync(key)).Payload.ToArray());
+        Assert.Equal(1, forwarder.FailedDnsQueries);
+        Assert.Equal(1, forwarder.FailedConnections);
+        Assert.Equal(1, forwarder.ConvertedDnsQueries);
+        Assert.Equal("Connected", forwarder.LastProxyAttempt);
+        Assert.Equal(0, forwarder.DirectConnections);
+        Assert.Equal(0, _connector.Attempts);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
     public async Task RedirectedDnsChecksActualServerAndReroutesEachQuery(bool trusted)
     {
         var server = IPAddress.Parse("192.0.2.53");

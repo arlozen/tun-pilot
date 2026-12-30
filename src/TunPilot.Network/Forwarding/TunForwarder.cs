@@ -249,9 +249,11 @@ public sealed class TunForwarder
                     {
                         await ConvertDnsAsync(key, first, dns, observer, send, lifetime.Token, stop);
                         // 下一个问题可能来自重绑的应用，重新确定归属并应用当前规则。
-                        lifetime.CancelAfter(_options.UdpIdleTimeout);
-                        try { first = await input.ReadAsync(lifetime.Token); }
-                        catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { return; }
+                        // 前一条查询可能已经超时。独立计算空闲期限，保留同端口已排队的问题。
+                        using var idle = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                        idle.CancelAfter(_options.UdpIdleTimeout);
+                        try { first = await input.ReadAsync(idle.Token); }
+                        catch (OperationCanceledException) when (idle.IsCancellationRequested) { return; }
                         key = first.Datagram!;
                         continue;
                     }
@@ -312,10 +314,15 @@ public sealed class TunForwarder
         {
             answer = await exchange(dns.Proxy, dns.Server, packet.Payload, token);
         }
-        catch when (!stop.IsCancellationRequested)
+        catch (Exception error) when (!stop.IsCancellationRequested &&
+            error is IOException or InvalidDataException or SocketException or TimeoutException or OperationCanceledException)
         {
             Interlocked.Increment(ref _dnsFailures);
-            throw;
+            Interlocked.Increment(ref _failed);
+            if (error is not InvalidDataException)
+                _lastProxyAttempt = "Failed";
+            _lastError = error is OperationCanceledException ? new TimeoutException("代理 DNS 查询超时。", error) : error;
+            return;
         }
         CountOpen(dns.Proxy);
         Interlocked.Increment(ref _dnsConverted);
