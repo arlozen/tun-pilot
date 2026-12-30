@@ -1,3 +1,4 @@
+using System.Net;
 using TunPilot.Dns;
 using TunPilot.Network;
 using TunPilot.Proxy;
@@ -10,11 +11,12 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
 {
     private CancellationTokenSource? _stop;
     public TunForwarder Forwarder { get; }
+    public DnsAssociationCache Dns { get; }
     public Task Completion { get; }
 
     public static async Task<WindowsForwardingSession> StartAsync(WintunAdapter adapter,
         TunNetworkConfiguration configuration, RoutingEngine engine, ForwardingOptions? options = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, IReadOnlyCollection<IPAddress>? trustedDnsServers = null)
     {
         ArgumentNullException.ThrowIfNull(adapter);
         ArgumentNullException.ThrowIfNull(configuration);
@@ -26,16 +28,18 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
         var addresses = await ProxyAddressBook.ResolveAsync(engine.Proxies, cancellationToken).ConfigureAwait(false);
         var connector = new OutboundConnector((socket, endpoint) =>
             WindowsSocketRouting.BindOutsideTunnel(adapter, socket, endpoint), addresses.Lookup);
-        var monitor = new WindowsRoutingMonitor(engine);
+        var dns = new DnsAssociationCache(trustedServers: trustedDnsServers);
+        var monitor = new WindowsRoutingMonitor(engine, dns);
         try
         {
             var forwarder = new TunForwarder(async (key, token) =>
             {
                 var (_, decision) = await monitor.InspectAsync(key, cancellationToken: token).ConfigureAwait(false);
                 return decision.Outbound;
-            }, connector, options, monitor.CanReuseUdpBinding);
+            }, connector, options, monitor.CanReuseUdpBinding,
+                key => dns.Observe(key.Protocol, key.RemoteAddress, key.RemotePort));
             adapter.ConfigureNetwork(configuration, cancellationToken);
-            return new WindowsForwardingSession(adapter, monitor, forwarder, cancellationToken);
+            return new WindowsForwardingSession(adapter, monitor, forwarder, dns, cancellationToken);
         }
         catch
         {
@@ -45,10 +49,11 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
     }
 
     private WindowsForwardingSession(WintunAdapter adapter, WindowsRoutingMonitor monitor, TunForwarder forwarder,
-        CancellationToken cancellationToken)
+        DnsAssociationCache dns, CancellationToken cancellationToken)
     {
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Forwarder = forwarder;
+        Dns = dns;
         Completion = RunAsync(adapter, monitor, _stop.Token);
     }
 

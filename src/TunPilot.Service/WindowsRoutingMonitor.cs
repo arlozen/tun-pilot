@@ -1,3 +1,4 @@
+using TunPilot.Dns;
 using TunPilot.Network;
 using TunPilot.Routing;
 
@@ -7,6 +8,7 @@ namespace TunPilot.Service;
 public sealed class WindowsRoutingMonitor : IAsyncDisposable
 {
     private readonly RoutingEngine _engine;
+    private readonly DnsAssociationCache? _dns;
     private readonly ProcessMonitor _processes;
     private readonly ConnectionOwnerResolver _resolver;
 
@@ -14,9 +16,10 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
     public Exception? EventError => _processes.EventError;
     public Exception? SnapshotError => _processes.SnapshotError;
 
-    public WindowsRoutingMonitor(RoutingEngine engine)
+    public WindowsRoutingMonitor(RoutingEngine engine, DnsAssociationCache? dns = null)
     {
         _engine = engine ?? throw new ArgumentNullException(nameof(engine));
+        _dns = dns;
         _processes = new ProcessMonitor(new WindowsProcessSnapshotProvider(), new WindowsProcessEventSource());
         _resolver = new ConnectionOwnerResolver(new WindowsConnectionTableProvider(), _processes);
     }
@@ -24,6 +27,10 @@ public sealed class WindowsRoutingMonitor : IAsyncDisposable
     public async ValueTask<(ConnectionOwnerResult Owner, RoutingDecision Decision)> InspectAsync(
         ConnectionKey connection, string? domain = null, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(connection);
+        // DNS 服务器本身可能也提供应用服务。查询只按服务器端点和进程分流。
+        if (connection.RemotePort != 53)
+            domain ??= _dns?.Lookup(connection.RemoteAddress);
         var owner = await _resolver.ResolveAsync(connection, cancellationToken).ConfigureAwait(false);
         return (owner, _engine.Route(owner.ToMetadata(domain)));
     }

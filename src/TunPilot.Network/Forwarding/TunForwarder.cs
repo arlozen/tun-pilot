@@ -32,6 +32,7 @@ public sealed class TunForwarder
     private readonly IOutboundConnector _connector;
     private readonly ForwardingOptions _options;
     private readonly Func<ConnectionKey, bool>? _canReuseDirectUdp;
+    private readonly Func<ConnectionKey, IFlowObserver?>? _observe;
     private readonly Dictionary<FlowId, Flow> _flows = [];
     private readonly Lock _gate = new();
     private int _running;
@@ -48,12 +49,13 @@ public sealed class TunForwarder
 
     public TunForwarder(Func<ConnectionKey, CancellationToken, ValueTask<Outbound>> route,
         IOutboundConnector connector, ForwardingOptions? options = null,
-        Func<ConnectionKey, bool>? canReuseDirectUdp = null)
+        Func<ConnectionKey, bool>? canReuseDirectUdp = null, Func<ConnectionKey, IFlowObserver?>? observe = null)
     {
         _route = route ?? throw new ArgumentNullException(nameof(route));
         _connector = connector ?? throw new ArgumentNullException(nameof(connector));
         _options = options ?? new ForwardingOptions();
         _canReuseDirectUdp = canReuseDirectUdp;
+        _observe = observe;
         _options.Validate();
     }
 
@@ -159,12 +161,13 @@ public sealed class TunForwarder
                         send(first.Reset(key));
                     return;
                 }
+                var observer = _observe?.Invoke(key);
                 if (key.Protocol == ProtocolType.Tcp)
                 {
                     using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
                     CountOpen(outbound);
                     lifetime.CancelAfter(_options.TcpIdleTimeout);
-                    tcp = new TcpFlow(key, first, send);
+                    tcp = new TcpFlow(key, first, send, observer);
                     await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
                     return;
                 }
@@ -172,8 +175,9 @@ public sealed class TunForwarder
                 await using var udp = await _connector.OpenUdpAsync(outbound, target, lifetime.Token);
                 CountOpen(outbound);
                 await udp.SendAsync(first.Payload, lifetime.Token);
+                observer?.Sent(first.Payload.Span);
                 lifetime.CancelAfter(_options.UdpIdleTimeout);
-                var next = await RelayUdpAsync(key, udp, input, send, lifetime, outbound == Outbound.Direct);
+                var next = await RelayUdpAsync(key, udp, input, send, lifetime, outbound == Outbound.Direct, observer);
                 if (next is not { Datagram: { } observation } packet)
                     return;
                 // 端口被复用。先释放旧关联，再用触发重查的数据报及其实际到达时间重新分流。
@@ -204,7 +208,8 @@ public sealed class TunForwarder
     }
 
     private async Task<TransportPacket?> RelayUdpAsync(ConnectionKey key, IUdpAssociation udp,
-        ChannelReader<TransportPacket> input, Action<byte[]> send, CancellationTokenSource lifetime, bool direct)
+        ChannelReader<TransportPacket> input, Action<byte[]> send, CancellationTokenSource lifetime, bool direct,
+        IFlowObserver? observer)
     {
         var token = lifetime.Token;
         var outgoing = input.ReadAsync(token).AsTask();
@@ -221,6 +226,7 @@ public sealed class TunForwarder
                     if (direct && _canReuseDirectUdp?.Invoke(key) == false)
                         return packet;
                     await udp.SendAsync(packet.Payload, token);
+                    observer?.Sent(packet.Payload.Span);
                     outgoing = input.ReadAsync(token).AsTask();
                 }
                 if (incoming.IsCompleted)
@@ -228,7 +234,10 @@ public sealed class TunForwarder
                     int count = await incoming;
                     int header = key.LocalAddress.AddressFamily == AddressFamily.InterNetwork ? 28 : 48;
                     if (count <= ushort.MaxValue - header)
+                    {
+                        observer?.Received(buffer.AsSpan(0, count));
                         send(TransportPacket.Udp(key, buffer.AsSpan(0, count)));
+                    }
                     else
                         Interlocked.Increment(ref _dropped);
                     incoming = udp.ReceiveAsync(buffer, token).AsTask();

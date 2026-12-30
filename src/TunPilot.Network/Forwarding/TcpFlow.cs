@@ -1,12 +1,13 @@
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Threading.Channels;
+using TunPilot.Core;
 
 namespace TunPilot.Network;
 
 // 仅终结本机协议栈到 TUN 的这一段 TCP。外部连接的可靠性和拥塞控制由出口套接字负责。
 // 一个读取者串行处理包、上游数据和重传，确认前保留的字节不超过未缩放的接收窗口。
-internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byte[]> send)
+internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byte[]> send, IFlowObserver? observer)
 {
     private const TcpFlags Ack = TcpFlags.Ack;
     private readonly Queue<(uint End, byte[] Bytes)> _pending = new();
@@ -78,6 +79,7 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
                 while (length > 0 && Available > 0)
                 {
                     int count = Math.Min(Math.Min(_mss, length), Available);
+                    observer?.Received(buffer.AsSpan(offset, count));
                     Transmit(TcpFlags.Psh, buffer.AsSpan(offset, count));
                     length -= count;
                     offset += count;
@@ -140,6 +142,7 @@ internal sealed class TcpFlow(ConnectionKey key, TransportPacket syn, Action<byt
             {
                 // 只有成功写入出口才推进 ACK。队列满时由本机 TCP 重传，不能重复交付。
                 await stream.WriteAsync(data, token);
+                observer?.Sent(data.Span);
                 _receiveNext += (uint)data.Length;
             }
             if (fin)

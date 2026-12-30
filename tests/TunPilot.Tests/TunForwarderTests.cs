@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Threading.Channels;
 using TunPilot.Core;
+using TunPilot.Dns;
 using TunPilot.Network;
 using TunPilot.Proxy;
 using Xunit;
@@ -73,6 +74,62 @@ public sealed class TunForwarderTests : IAsyncDisposable
     {
         while (forwarder.ActiveConnections != 0)
             await Task.Delay(5, Token);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ForwardedDnsAssociatesBeforeDeliveryAndLeavesPayloadIntact(bool tcp)
+    {
+        var cache = new DnsAssociationCache();
+        var forwarder = new TunForwarder((_, _) => ValueTask.FromResult(Outbound.Direct), _connector,
+            observe: key => cache.Observe(key.Protocol, key.RemoteAddress, key.RemotePort));
+        _running = forwarder.RunAsync(_outgoing.Take, bytes => _replies.Writer.TryWrite(bytes), Token);
+        var key = new ConnectionKey(tcp ? ProtocolType.Tcp : ProtocolType.Udp, IPAddress.Parse("192.0.2.53"),
+            53, IPAddress.Parse("192.0.2.1"), 49000, DateTimeOffset.UnixEpoch);
+        byte[] query = DnsMessage.CreateQuery("site.example", AddressFamily.InterNetwork, out _);
+        var address = DnsSamples.Address;
+        byte[] answer = DnsSamples.Reply(query, DnsSamples.Record(1, 30, address.GetAddressBytes()));
+        if (tcp)
+        {
+            _outgoing.Add(TransportPacket.Tcp(key, Syn, 10, 0));
+            using var peer = await _connector.Listener.AcceptSocketAsync(Token);
+            using var stream = new NetworkStream(peer);
+            uint ack = (await ReadAsync(key)).Sequence + 1;
+            byte[] request = DnsSamples.Frame(query);
+            var first = TransportPacket.Tcp(key, Ack, 11, ack, request.AsSpan(0, 5));
+            _outgoing.Add(first);
+            _outgoing.Add(first);
+            _outgoing.Add(TransportPacket.Tcp(key, Ack, 16, ack, request.AsSpan(5)));
+            Assert.Equal(16u, (await ReadAsync(key)).Ack);
+            Assert.Equal(16u, (await ReadAsync(key)).Ack);
+            Assert.Equal(11u + request.Length, (await ReadAsync(key)).Ack);
+            byte[] received = new byte[request.Length];
+            await stream.ReadExactlyAsync(received, Token);
+            Assert.Equal(request, received);
+            byte[] response = DnsSamples.Frame(answer);
+            await stream.WriteAsync(response, Token);
+            var data = new List<byte>();
+            while (data.Count < response.Length)
+                data.AddRange((await ReadAsync(key)).Payload.ToArray());
+            Assert.Equal(response, data);
+        }
+        else
+        {
+            var peer = _connector.Peer;
+            foreach (byte[] request in new[] { query, new byte[] { 1, 2 }, query })
+            {
+                _outgoing.Add(TransportPacket.Udp(key, request));
+                var outgoing = await peer.ReceiveAsync(Token);
+                Assert.Equal(request, outgoing.Buffer);
+                byte[] reply = request == query ? answer : request;
+                await peer.SendAsync(reply, outgoing.RemoteEndPoint, Token);
+                Assert.Equal(reply, (await ReadAsync(key)).Payload.ToArray());
+            }
+        }
+        Assert.Equal("site.example", cache.Lookup(address));
+        Assert.Equal(1, forwarder.DirectConnections);
+        Assert.Null(forwarder.LastError);
     }
 
     [Fact]

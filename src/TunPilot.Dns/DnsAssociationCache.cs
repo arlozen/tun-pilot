@@ -1,4 +1,6 @@
 using System.Net;
+using System.Net.Sockets;
+using TunPilot.Core;
 
 namespace TunPilot.Dns;
 
@@ -20,19 +22,27 @@ public sealed class DnsAssociationCache
     }
 
     private readonly TimeProvider _clock;
+    private readonly HashSet<IPAddress>? _servers;
     private readonly long _start;
     private readonly int _capacity;
     private readonly Lock _gate = new();
     private readonly LinkedList<Entry> _order = [];
     private readonly Dictionary<IPAddress, LinkedListNode<Entry>> _entries = [];
 
-    public DnsAssociationCache(int capacity = 4096, TimeProvider? clock = null)
+    public DnsAssociationCache(int capacity = 4096, TimeProvider? clock = null,
+        IEnumerable<IPAddress>? trustedServers = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(capacity);
         _capacity = capacity;
+        _servers = trustedServers?.ToHashSet();
         _clock = clock ?? TimeProvider.System;
         _start = _clock.GetTimestamp();
     }
+
+    /// <summary>只跟踪指定服务器上的普通 DNS 流量。未指定列表时跟踪所有经过隧道的 53 端口。</summary>
+    public IFlowObserver? Observe(ProtocolType protocol, IPAddress server, int port) =>
+        port == 53 && protocol is ProtocolType.Tcp or ProtocolType.Udp && _servers?.Contains(server) != false
+            ? new DnsFlowObserver(this, protocol, _clock) : null;
 
     public string? Lookup(IPAddress address)
     {
