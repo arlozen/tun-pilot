@@ -12,6 +12,7 @@ internal interface IForwardingSession : IAsyncDisposable
     TunForwarder Forwarder { get; }
     DnsAssociationCache Dns { get; }
     WindowsRoutingMonitor? Monitor => null;
+    ProxyMonitor? Proxies => null;
 }
 
 /// <summary>自有网卡在转发器停止、网络恢复和监视器释放之后关闭。</summary>
@@ -22,6 +23,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
     public TunForwarder Forwarder => session.Forwarder;
     public DnsAssociationCache Dns => session.Dns;
     public WindowsRoutingMonitor Monitor => session.Monitor;
+    public ProxyMonitor Proxies => session.Proxies;
 
     public static async Task<IForwardingSession> StartAsync(RuntimeConfiguration config, CancellationToken token)
     {
@@ -51,7 +53,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
 internal sealed record ForwardingStatus(ForwardingState State, long Revision = 0,
     DateTimeOffset? StartedAt = null, string? Adapter = null, TunForwarder? Forwarder = null,
     DnsAssociationCache? Dns = null, Exception? Error = null,
-    WindowsRoutingMonitor? Monitor = null, RuntimeConfiguration? Configuration = null);
+    WindowsRoutingMonitor? Monitor = null, RuntimeConfiguration? Configuration = null, ProxyMonitor? Proxies = null);
 
 /// <summary>命令按序执行。停止可以打断正在进行的启动，旧会话的完成通知不能停止新会话。</summary>
 internal sealed class ForwardingController(
@@ -92,7 +94,7 @@ internal sealed class ForwardingController(
                 }
                 _status = new(ForwardingState.Running, _status.Revision + 1,
                     DateTimeOffset.UtcNow, active.AdapterName, active.Forwarder, active.Dns,
-                    Monitor: active.Monitor, Configuration: config);
+                    Monitor: active.Monitor, Configuration: config, Proxies: active.Proxies);
                 _ = ObserveAsync(active);
             }
             catch (OperationCanceledException) when (startup.IsCancellationRequested && _session is null)

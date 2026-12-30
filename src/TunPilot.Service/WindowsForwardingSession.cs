@@ -14,6 +14,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
     public DnsAssociationCache Dns { get; }
     public Task Completion { get; }
     internal WindowsRoutingMonitor Monitor { get; }
+    internal ProxyMonitor Proxies { get; }
 
     public static async Task<WindowsForwardingSession> StartAsync(WintunAdapter adapter,
         TunNetworkConfiguration configuration, RoutingEngine engine, ForwardingOptions? options = null,
@@ -27,8 +28,8 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
             throw new InvalidOperationException("需要已启动、尚未接管的自有 Wintun 会话。");
 
         var addresses = await ProxyAddressBook.ResolveAsync(engine.Proxies, cancellationToken).ConfigureAwait(false);
-        var connector = new OutboundConnector((socket, endpoint) =>
-            WindowsSocketRouting.BindOutsideTunnel(adapter, socket, endpoint), addresses.Lookup);
+        var connector = new ProxyMonitor(new OutboundConnector((socket, endpoint) =>
+            WindowsSocketRouting.BindOutsideTunnel(adapter, socket, endpoint), addresses.Lookup));
         var dns = new DnsAssociationCache(trustedServers: trustedDnsServers);
         var monitor = new WindowsRoutingMonitor(engine, dns);
         try
@@ -39,7 +40,7 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
                 ObserveDns = dns.Observe
             };
             adapter.ConfigureNetwork(configuration, cancellationToken);
-            return new WindowsForwardingSession(adapter, monitor, forwarder, dns, cancellationToken);
+            return new WindowsForwardingSession(adapter, monitor, forwarder, dns, connector, cancellationToken);
         }
         catch
         {
@@ -49,10 +50,11 @@ public sealed class WindowsForwardingSession : IAsyncDisposable
     }
 
     private WindowsForwardingSession(WintunAdapter adapter, WindowsRoutingMonitor monitor, TunForwarder forwarder,
-        DnsAssociationCache dns, CancellationToken cancellationToken)
+        DnsAssociationCache dns, ProxyMonitor proxies, CancellationToken cancellationToken)
     {
         _stop = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         Monitor = monitor;
+        Proxies = proxies;
         Forwarder = forwarder;
         Dns = dns;
         Completion = RunAsync(adapter, monitor, _stop.Token);
