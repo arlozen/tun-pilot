@@ -131,6 +131,7 @@ public sealed class DnsTests
         cache.Record("api.example", first);
         clock.Advance(4);
         cache.Record("cdn.example", new([Address], TimeSpan.FromSeconds(3)));
+        Assert.Equal(1, cache.AssociatedAddresses);
         Assert.Null(cache.Lookup(Address));
         Assert.Equal("api.example", cache.Lookup(Address6));
         clock.Advance(3);
@@ -140,6 +141,7 @@ public sealed class DnsTests
         Assert.Null(cache.Lookup(Address6));
         clock.Advance(5);
         Assert.Null(cache.Lookup(IPAddress.Loopback));
+        Assert.Equal(1, cache.AssociatedAddresses);
         Assert.Equal("api.example", cache.Lookup(Address));
         clock.Advance(15);
         Assert.Null(cache.Lookup(Address));

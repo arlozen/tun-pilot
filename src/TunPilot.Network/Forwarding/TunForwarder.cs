@@ -41,16 +41,40 @@ public sealed class TunForwarder
     private readonly Dictionary<FlowId, Flow> _flows = [];
     private readonly Lock _gate = new();
     private int _running;
-    private long _direct, _proxied, _rejected, _failed, _dropped;
+    private long _direct, _proxied, _rejected, _failed;
+    private long _filtered, _queueFull, _limit, _unmatched, _ringFull, _oversized;
+    private long _uploaded, _downloaded;
+    private volatile string? _lastProxyAttempt;
     private long _tlsSni, _httpHost, _sniffFallbacks;
     private volatile Exception? _lastError;
 
     public int ActiveConnections { get { lock (_gate) return _flows.Count; } }
+    public (int Tcp, int Udp) ActiveByProtocol
+    {
+        get
+        {
+            lock (_gate)
+            {
+                int tcp = _flows.Keys.Count(key => key.Protocol == ProtocolType.Tcp);
+                return (tcp, _flows.Count - tcp);
+            }
+        }
+    }
+    public long UploadedBytes => Interlocked.Read(ref _uploaded);
+    public long DownloadedBytes => Interlocked.Read(ref _downloaded);
+    public string? LastProxyAttempt => _lastProxyAttempt;
     public long DirectConnections => Interlocked.Read(ref _direct);
     public long ProxiedConnections => Interlocked.Read(ref _proxied);
     public long RejectedConnections => Interlocked.Read(ref _rejected);
     public long FailedConnections => Interlocked.Read(ref _failed);
-    public long DroppedPackets => Interlocked.Read(ref _dropped);
+    public long FilteredPackets => Interlocked.Read(ref _filtered);
+    public long QueueFullDrops => Interlocked.Read(ref _queueFull);
+    public long ConnectionLimitDrops => Interlocked.Read(ref _limit);
+    public long UnmatchedTcpDrops => Interlocked.Read(ref _unmatched);
+    public long SendRingDrops => Interlocked.Read(ref _ringFull);
+    public long OversizedDrops => Interlocked.Read(ref _oversized);
+    public long DroppedPackets => FilteredPackets + QueueFullDrops + ConnectionLimitDrops +
+        UnmatchedTcpDrops + SendRingDrops + OversizedDrops;
     public long TlsSniConnections => Interlocked.Read(ref _tlsSni);
     public long HttpHostConnections => Interlocked.Read(ref _httpHost);
     public long SniffFallbacks => Interlocked.Read(ref _sniffFallbacks);
@@ -114,7 +138,7 @@ public sealed class TunForwarder
             try { send(bytes); }
             catch (Win32Exception error) when (error.NativeErrorCode == 111) // 发送环满，TCP 可重传。
             {
-                Interlocked.Increment(ref _dropped);
+                Interlocked.Increment(ref _ringFull);
             }
         }
     }
@@ -123,7 +147,7 @@ public sealed class TunForwarder
     {
         if (!TransportPacket.TryRead(bytes, out var key, out var packet) || key.RemoteAddress.Equals(ipv4Broadcast))
         {
-            Interlocked.Increment(ref _dropped);
+            Interlocked.Increment(ref _filtered);
             return;
         }
         var id = new FlowId(key.Protocol, key.LocalAddress, key.LocalPort, key.RemoteAddress, key.RemotePort);
@@ -133,7 +157,7 @@ public sealed class TunForwarder
             if (_flows.TryGetValue(id, out var flow))
             {
                 if (!flow.Writer.TryWrite(packet))
-                    Interlocked.Increment(ref _dropped);
+                    Interlocked.Increment(ref _queueFull);
                 return;
             }
             if (_flows.Count < _options.MaxConnections && (!tcp || packet.IsSyn))
@@ -155,7 +179,10 @@ public sealed class TunForwarder
                 return;
             }
         }
-        Interlocked.Increment(ref _dropped);
+        if (tcp && !packet.IsSyn)
+            Interlocked.Increment(ref _unmatched);
+        else
+            Interlocked.Increment(ref _limit);
         if (tcp && !packet.IsReset)
             send(packet.Reset(key));
     }
@@ -165,6 +192,7 @@ public sealed class TunForwarder
     {
         var target = new IPEndPoint(key.RemoteAddress, key.RemotePort);
         TcpFlow? tcp = null;
+        bool dialingProxy = false;
         try
         {
             while (!stop.IsCancellationRequested)
@@ -173,10 +201,11 @@ public sealed class TunForwarder
                 lifetime.CancelAfter(_options.ConnectTimeout);
                 var plan = await _route(key, lifetime.Token);
                 var outbound = plan.Fallback;
+                var observer = new TrafficObserver(this, _observe?.Invoke(key));
                 if (key.Protocol == ProtocolType.Tcp && key.RemotePort != 53 &&
                     _options.EnableDomainSniffing && plan.ByDomain is { } byDomain)
                 {
-                    tcp = new TcpFlow(key, first, send, _observe?.Invoke(key));
+                    tcp = new TcpFlow(key, first, send, observer);
                     var sniffed = await tcp.SniffAsync(input, lifetime, _options);
                     if (sniffed is null) // 本机已复位连接。
                         return;
@@ -201,18 +230,20 @@ public sealed class TunForwarder
                         send(tcp?.Reset() ?? first.Reset(key));
                     return;
                 }
+                dialingProxy = outbound is Outbound.Socks5;
                 if (key.Protocol == ProtocolType.Tcp)
                 {
                     using var socket = await _connector.ConnectTcpAsync(outbound, target, lifetime.Token);
+                    dialingProxy = false;
                     CountOpen(outbound);
                     lifetime.CancelAfter(_options.TcpIdleTimeout);
-                    tcp ??= new TcpFlow(key, first, send, _observe?.Invoke(key));
+                    tcp ??= new TcpFlow(key, first, send, observer);
                     await tcp.RunAsync(socket, input, lifetime, _options.TcpIdleTimeout);
                     return;
                 }
 
-                var observer = _observe?.Invoke(key);
                 await using var udp = await _connector.OpenUdpAsync(outbound, target, lifetime.Token);
+                dialingProxy = false;
                 CountOpen(outbound);
                 await udp.SendAsync(first.Payload, lifetime.Token);
                 observer?.Sent(first.Payload.Span);
@@ -229,6 +260,8 @@ public sealed class TunForwarder
         {
             if (stop.IsCancellationRequested)
                 return;
+            if (dialingProxy)
+                _lastProxyAttempt = "Failed";
             _lastError = error is OperationCanceledException ? new TimeoutException("连接建立或 TCP 空闲超时。", error) : error;
             Interlocked.Increment(ref _failed);
             if (key.Protocol == ProtocolType.Tcp)
@@ -244,7 +277,26 @@ public sealed class TunForwarder
         if (outbound == Outbound.Direct)
             Interlocked.Increment(ref _direct);
         else
+        {
+            _lastProxyAttempt = "Connected";
             Interlocked.Increment(ref _proxied);
+        }
+    }
+
+    // 统计去重后的应用载荷，排除 TCP 重传和代理封装。
+    private sealed class TrafficObserver(TunForwarder owner, IFlowObserver? inner) : IFlowObserver
+    {
+        public void Sent(ReadOnlySpan<byte> data)
+        {
+            Interlocked.Add(ref owner._uploaded, data.Length);
+            inner?.Sent(data);
+        }
+
+        public void Received(ReadOnlySpan<byte> data)
+        {
+            Interlocked.Add(ref owner._downloaded, data.Length);
+            inner?.Received(data);
+        }
     }
 
     private async Task<TransportPacket?> RelayUdpAsync(ConnectionKey key, IUdpAssociation udp,
@@ -279,7 +331,7 @@ public sealed class TunForwarder
                         send(TransportPacket.Udp(key, buffer.AsSpan(0, count)));
                     }
                     else
-                        Interlocked.Increment(ref _dropped);
+                        Interlocked.Increment(ref _oversized);
                     incoming = udp.ReceiveAsync(buffer, token).AsTask();
                 }
                 lifetime.CancelAfter(_options.UdpIdleTimeout);

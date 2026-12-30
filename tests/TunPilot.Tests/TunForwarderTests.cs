@@ -58,6 +58,7 @@ public sealed partial class TunForwarderTests : IAsyncDisposable
         Assert.Equal(new byte[] { 2 }, (await _connector.Peer.ReceiveAsync(Token)).Buffer);
         Assert.Single(_decisions);
         Assert.Equal(1, forwarder.DroppedPackets);
+        Assert.Equal(1, forwarder.FilteredPackets);
     }
 
     private async Task<TransportPacket> ReadAsync(ConnectionKey key)
@@ -192,6 +193,8 @@ public sealed partial class TunForwarderTests : IAsyncDisposable
         await WaitEmptyAsync(forwarder);
         Assert.Single(_decisions);
         Assert.Equal(1, forwarder.DirectConnections);
+        Assert.Equal(5, forwarder.UploadedBytes);
+        Assert.Equal(5, forwarder.DownloadedBytes);
         Assert.Null(forwarder.LastError);
     }
 
@@ -236,6 +239,9 @@ public sealed partial class TunForwarderTests : IAsyncDisposable
         }
         await WaitEmptyAsync(forwarder);
         var first = Assert.Single(_decisions);
+        Assert.Equal(4, forwarder.UploadedBytes);
+        Assert.Equal(4, forwarder.DownloadedBytes);
+        Assert.Equal((0, 0), forwarder.ActiveByProtocol);
         Assert.Equal(key.RemoteAddress, first.LocalAddress);
         Assert.Equal(key.LocalAddress, first.RemoteAddress);
         _outgoing.Add(TransportPacket.Udp(key, [1]));
@@ -310,6 +316,7 @@ public sealed partial class TunForwarderTests : IAsyncDisposable
         Assert.Equal(1, forwarder.FailedConnections);
         Assert.Equal(2, _decisions.Count);
         Assert.Equal(1, forwarder.DroppedPackets);
+        Assert.Equal(1, forwarder.ConnectionLimitDrops);
     }
 
     [Theory]
@@ -331,6 +338,8 @@ public sealed partial class TunForwarderTests : IAsyncDisposable
         Assert.Equal(Rst, response.Flags);
         Assert.Equal(78u, response.Sequence);
         Assert.Equal(4, forwarder.DroppedPackets);
+        Assert.Equal(2, forwarder.FilteredPackets);
+        Assert.Equal(2, forwarder.UnmatchedTcpDrops);
         Assert.Empty(_decisions);
     }
 

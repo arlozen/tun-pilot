@@ -44,6 +44,26 @@ public sealed class DnsAssociationCache
         port == 53 && protocol is ProtocolType.Tcp or ProtocolType.Udp && _servers?.Contains(server) != false
             ? new DnsFlowObserver(this, protocol, _clock) : null;
 
+    /// <summary>当前可以唯一推断名称的 IP 地址数，排除过期和歧义项。</summary>
+    public int AssociatedAddresses
+    {
+        get
+        {
+            lock (_gate)
+            {
+                var now = _clock.GetElapsedTime(_start);
+                int count = 0;
+                foreach (var entry in _order)
+                {
+                    entry.Prune(now);
+                    if (entry.Names.Count == 1)
+                        count++;
+                }
+                return count;
+            }
+        }
+    }
+
     public string? Lookup(IPAddress address)
     {
         ArgumentNullException.ThrowIfNull(address);

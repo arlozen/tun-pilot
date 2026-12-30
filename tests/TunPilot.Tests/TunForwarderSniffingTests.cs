@@ -101,6 +101,7 @@ public sealed partial class TunForwarderTests
         Assert.Equal(tls ? 1 : 0, forwarder.TlsSniConnections);
         Assert.Equal(tls ? 0 : 1, forwarder.HttpHostConnections);
         Assert.Equal(1, forwarder.ProxiedConnections);
+        Assert.Equal("Connected", forwarder.LastProxyAttempt);
         Assert.Equal(0, forwarder.SniffFallbacks);
         Assert.Null(forwarder.LastError);
     }
@@ -200,6 +201,7 @@ public sealed partial class TunForwarderTests
         Assert.Equal(ack, reset.Sequence);
         await WaitEmptyAsync(forwarder);
         Assert.Equal(1, forwarder.FailedConnections);
+        Assert.Equal("Failed", forwarder.LastProxyAttempt);
         Assert.IsType<TimeoutException>(forwarder.LastError);
         Assert.Equal(1, _connector.Attempts);
         Assert.Equal(0, forwarder.DirectConnections);
