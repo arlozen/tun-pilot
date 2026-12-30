@@ -1,3 +1,4 @@
+using TunPilot.Dns;
 using TunPilot.Network;
 
 namespace TunPilot.Service;
@@ -8,6 +9,7 @@ internal interface IForwardingSession : IAsyncDisposable
 {
     Task Completion { get; }
     TunForwarder Forwarder { get; }
+    DnsAssociationCache Dns { get; }
 }
 
 /// <summary>自有网卡在转发器停止、网络恢复和监视器释放之后关闭。</summary>
@@ -15,6 +17,7 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
 {
     public Task Completion => session.Completion;
     public TunForwarder Forwarder => session.Forwarder;
+    public DnsAssociationCache Dns => session.Dns;
 
     public static async Task<IForwardingSession> StartAsync(RuntimeConfiguration config, CancellationToken token)
     {
@@ -42,7 +45,8 @@ internal sealed class OwnedSession(WintunAdapter adapter, WindowsForwardingSessi
 }
 
 internal sealed record ForwardingStatus(ForwardingState State, long Revision = 0,
-    DateTimeOffset? StartedAt = null, string? Adapter = null, TunForwarder? Forwarder = null, Exception? Error = null);
+    DateTimeOffset? StartedAt = null, string? Adapter = null, TunForwarder? Forwarder = null,
+    DnsAssociationCache? Dns = null, Exception? Error = null);
 
 /// <summary>命令按序执行。停止可以打断正在进行的启动，旧会话的完成通知不能停止新会话。</summary>
 internal sealed class ForwardingController(
@@ -84,7 +88,7 @@ internal sealed class ForwardingController(
                     throw new IOException("启动期间转发会话已结束。");
                 }
                 _status = new(ForwardingState.Running, _status.Revision + 1,
-                    DateTimeOffset.UtcNow, config.Name, active.Forwarder);
+                    DateTimeOffset.UtcNow, config.Name, active.Forwarder, active.Dns);
                 _ = ObserveAsync(active);
             }
             catch (OperationCanceledException) when (startup.IsCancellationRequested && _session is null)

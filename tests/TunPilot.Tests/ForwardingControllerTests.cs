@@ -14,6 +14,7 @@ public sealed class ForwardingControllerTests
     {
         public TaskCompletionSource End { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Task Completion => End.Task;
+        public TunPilot.Dns.DnsAssociationCache Dns { get; } = new();
         public TunForwarder Forwarder { get; } = new((_, _) => ValueTask.FromResult(Outbound.Reject), new OutboundConnector());
         public int Closed { get; private set; }
 

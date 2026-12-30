@@ -4,7 +4,7 @@ TunPilot 是一个面向 Windows 的 TUN 分流管理器项目。目标是让用
 
 **v0.9 支持从 TCP 连接的 TLS SNI 和明文 HTTP Host 提取域名。** 即使 DNS 查询没经过 Wintun，或多个域名共用一个 IP，仍可按本次连接的域名分流。IPv4、IPv6 单播 TCP 和 UDP 继续支持 DNS 关联、进程和目标地址规则。白名单走 `DIRECT`，其余流量可选择无认证 SOCKS5 出口或 `REJECT`。首次创建网卡可能安装驱动。构建和默认测试不加载 `wintun.dll`。
 
-桌面端和服务端仍为类库。服务端调用方显式启动和停止转发。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 库不修改系统代理、DNS 或防火墙。
+服务端可以独立运行，桌面端仍为类库。单独调用 `ConfigureNetwork` 只配置地址与路由，进入 TUN 的包仍需调用方处理。**接管默认流量会影响已有连接及未支持的协议。** 程序不修改系统代理、DNS 或防火墙。
 
 ## 构建与测试
 
@@ -25,6 +25,19 @@ dotnet test TunPilot.sln --no-build
 - `autoStart` 默认关闭。示例的 `tun` 指定自有网卡名称、双栈本地地址和测试路由。`addresses` 使用主机地址和前缀长度，`routes` 与可选的 `excludedRoutes` 使用网络地址和前缀长度。默认接管需要显式配置。配置校验不检查当前系统路由、权限和实际连通性。
 - 可选的 `forwarding` 使用下文的转发及嗅探参数，字段名为小驼峰，时间按 `hh:mm:ss` 填写，可带小数秒。`trustedDnsServers` 省略或为 `null` 时观察全部，空数组关闭关联。
 - `logging.statusIntervalSeconds` 默认 5，范围 1 到 3600。`logging.maxBytes` 默认 1048576，范围 4096 到 104857600。重复和未知字段均拒绝。
+
+## 控制台
+
+构建后可在仓库根目录离线校验配置。第二条命令仅在管理员测试虚拟机内执行，按下文准备 Wintun，把配置放在管理员可写的受保护目录。
+
+```powershell
+dotnet run --no-build --project src/TunPilot.Service -- --validate-config examples/config.json
+dotnet run --no-build --project src/TunPilot.Service -- --console --config C:\TunPilot\config.json
+```
+
+`autoStart` 为 true 时启动即转发。输入 `start`、`stop`、`restart`、`reload`、`status` 控制会话，`exit`、输入结束或 Ctrl+C 退出并清理。每次启动和重载读取完整文件。热重载仅支持 `routing`，新增未预解析的代理域名、网卡和转发参数变化需重启会话，日志参数变化需重启进程。配置校验失败保留原会话，重启通过校验后先关闭旧会话，若新会话启动失败则报告故障。
+
+状态写入配置路径加 `.status.json`，事件写入同路径加 `.log`，达到上限轮换至 `.log.1`。每次会话独立统计去重后的应用载荷、过滤与丢包原因和可唯一关联的 DNS 地址数。`LastProxyAttempt` 只报告最近一次代理建连结果。停止后保留上一会话统计，进程强退时文件可能过期，请核对时间戳和 PID。
 
 ## 启动 TCP 和 UDP 转发
 
